@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Context as _;
 
 pub fn render_message(template: &str, config: &minijinja::Value) -> anyhow::Result<String> {
@@ -12,33 +14,99 @@ fn base_env() -> minijinja::Environment<'static> {
     env
 }
 
+/// Facts about the running bxwrp process that tool templates can name.
+#[derive(Clone, serde::Serialize)]
+pub struct RunInfo {
+    bxwrp_exe: String,
+    bxwrp_pid: u32,
+    bxwrp_cwd: String,
+}
+
+impl RunInfo {
+    const NAMES: [&'static str; 3] = ["bxwrp_exe", "bxwrp_pid", "bxwrp_cwd"];
+
+    pub fn current(cwd: &Path) -> anyhow::Result<Self> {
+        let exe = std::env::current_exe().context("the bxwrp executable")?;
+        Ok(Self {
+            bxwrp_exe: utf8(&exe, "bxwrp_exe")?,
+            bxwrp_pid: std::process::id(),
+            bxwrp_cwd: utf8(cwd, "bxwrp_cwd")?,
+        })
+    }
+
+    pub fn render(&self, template: &str) -> anyhow::Result<String> {
+        let env = base_env();
+        let parsed = env
+            .template_from_str(template)
+            .with_context(|| format!("template {template:?}"))?;
+        for variable in &parsed.undeclared_variables(false) {
+            anyhow::ensure!(
+                Self::NAMES.contains(&variable.as_str()),
+                "template {template:?} names {{{{ {variable} }}}}; \
+                 only {{{{ bxwrp_exe }}}}, {{{{ bxwrp_pid }}}}, and {{{{ bxwrp_cwd }}}} exist",
+            );
+        }
+        parsed
+            .render(minijinja::Value::from(minijinja::value::Serde(self)))
+            .with_context(|| format!("template {template:?}"))
+    }
+}
+
+fn utf8(path: &Path, name: &str) -> anyhow::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .with_context(|| format!("{name}: {} is not UTF-8", path.display()))
+}
+
+#[derive(serde::Serialize)]
+struct FillContext<'a> {
+    value: &'a str,
+    #[serde(flatten)]
+    run: &'a RunInfo,
+}
+
 #[derive(Clone)]
 pub struct ArgsTemplate {
     elements: Vec<String>,
     takes_value: bool,
+    run: RunInfo,
 }
 
 impl ArgsTemplate {
-    pub(crate) fn new(elements: Vec<String>) -> anyhow::Result<Self> {
+    /// Elements that do not name `{{ value }}` are rendered now; the rest
+    /// are rendered by [`Self::fill`].
+    pub(crate) fn new(elements: Vec<String>, run: &RunInfo) -> anyhow::Result<Self> {
         let env = base_env();
         let mut takes_value = false;
-        for element in &elements {
+        let mut rendered = Vec::with_capacity(elements.len());
+        for element in elements {
             let template = env
-                .template_from_str(element)
+                .template_from_str(&element)
                 .with_context(|| format!("template {element:?}"))?;
             let variables = template.undeclared_variables(false);
             for variable in &variables {
                 anyhow::ensure!(
-                    variable == "value",
+                    variable == "value" || RunInfo::NAMES.contains(&variable.as_str()),
                     "template {element:?} names {{{{ {variable} }}}}; \
-                     only {{{{ value }}}} exists",
+                     only {{{{ value }}}}, {{{{ bxwrp_exe }}}}, {{{{ bxwrp_pid }}}}, \
+                     and {{{{ bxwrp_cwd }}}} exist",
                 );
             }
-            takes_value = takes_value || variables.contains("value");
+            if variables.contains("value") {
+                takes_value = true;
+                rendered.push(element);
+            } else {
+                rendered.push(
+                    template
+                        .render(minijinja::Value::from(minijinja::value::Serde(run)))
+                        .with_context(|| format!("template {element:?}"))?,
+                );
+            }
         }
         Ok(Self {
-            elements,
+            elements: rendered,
             takes_value,
+            run: run.clone(),
         })
     }
 
@@ -54,11 +122,18 @@ impl ArgsTemplate {
 
     pub fn fill(&self, value: &str) -> anyhow::Result<Vec<String>> {
         let env = base_env();
+        let context = FillContext {
+            value,
+            run: &self.run,
+        };
         self.elements
             .iter()
             .map(|element| {
-                env.render_str(element, minijinja::context! { value })
-                    .with_context(|| format!("template {element:?}"))
+                env.render_str(
+                    element,
+                    minijinja::Value::from(minijinja::value::Serde(&context)),
+                )
+                .with_context(|| format!("template {element:?}"))
             })
             .collect()
     }

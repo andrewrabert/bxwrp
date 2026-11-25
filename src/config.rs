@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use crate::host_tool::HostExecutable;
 use crate::mcp::{Bash, Def, Edit, Invocation, Read, Write};
 use crate::mount::PathFilter;
-use crate::template::ArgsTemplate;
+use crate::template::{ArgsTemplate, RunInfo};
 
 const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
 
@@ -641,7 +641,7 @@ pub struct RemainderSpec {
     pub prefix: Vec<String>,
 }
 
-fn mcp_tools(config: Option<&McpConfig>) -> anyhow::Result<Vec<Def>> {
+fn mcp_tools(config: Option<&McpConfig>, run: &RunInfo) -> anyhow::Result<Vec<Def>> {
     let mut available: HashSet<Def> = [
         Def::new(Bash),
         Def::new(Read),
@@ -652,7 +652,7 @@ fn mcp_tools(config: Option<&McpConfig>) -> anyhow::Result<Vec<Def>> {
     .collect();
     let stated = config.and_then(|mcp| mcp.tools.as_ref());
     for (name, entry) in stated.into_iter().flatten() {
-        let def = Def::new(Invocation::new(resolve_tool(name, entry)?));
+        let def = Def::new(Invocation::new(resolve_tool(name, entry, run)?));
         anyhow::ensure!(
             available.insert(def),
             "mcp.tools: {} shadows a built-in tool",
@@ -672,7 +672,11 @@ fn mcp_tools(config: Option<&McpConfig>) -> anyhow::Result<Vec<Def>> {
         .collect()
 }
 
-fn resolve_tool(name: &ToolName, entry: &McpToolConfig) -> anyhow::Result<McpTool> {
+fn resolve_tool(
+    name: &ToolName,
+    entry: &McpToolConfig,
+    run: &RunInfo,
+) -> anyhow::Result<McpTool> {
     let (path, fixed_args) = match entry.path.clone() {
         McpToolPath::Program(path) => (path, Vec::new()),
         McpToolPath::Argv(argv) => {
@@ -692,6 +696,7 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig) -> anyhow::Result<McpToo
             cwd: entry.cwd.clone(),
             env: entry.env.clone(),
         },
+        run,
     )?;
     let mut params = Vec::new();
     for (param_name, param) in entry.arg.iter().flatten() {
@@ -703,14 +708,15 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig) -> anyhow::Result<McpToo
         );
         let context = || format!("tool {}: arg {param_name}", name.as_ref());
         let default =
-            ArgsTemplate::new(param.default.clone().unwrap_or_default()).with_context(context)?;
+            ArgsTemplate::new(param.default.clone().unwrap_or_default(), run)
+                .with_context(context)?;
         anyhow::ensure!(
             !default.takes_value(),
             "tool {}: arg {param_name}: default holds {{{{ value }}}} \
              but no value exists when unset",
             name.as_ref(),
         );
-        let args = ArgsTemplate::new(param.args.clone()).with_context(context)?;
+        let args = ArgsTemplate::new(param.args.clone(), run).with_context(context)?;
         params.push(ParamSpec {
             name: param_name.to_string(),
             description: param.description.clone(),
@@ -735,7 +741,11 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig) -> anyhow::Result<McpToo
     })
 }
 
-fn host_executable(name: &ToolName, entry: ToolConfig) -> anyhow::Result<HostExecutable> {
+fn host_executable(
+    name: &ToolName,
+    entry: ToolConfig,
+    run: &RunInfo,
+) -> anyhow::Result<HostExecutable> {
     let ToolConfig {
         path,
         description: _,
@@ -743,10 +753,17 @@ fn host_executable(name: &ToolName, entry: ToolConfig) -> anyhow::Result<HostExe
         cwd,
         env,
     } = entry;
+    let context = || format!("tool {}: path", name.as_ref());
+    let path = ToolPath::from(run.render(&String::from(path)).with_context(context)?);
     let executable = match path {
         ToolPath::Program(program) => PathBuf::from(program),
         ToolPath::Path(path) => path,
     };
+    let args = args
+        .unwrap_or_default()
+        .iter()
+        .map(|arg| run.render(arg).with_context(context))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let cwd = match cwd {
         None => None,
         Some(cwd) => {
@@ -766,7 +783,7 @@ fn host_executable(name: &ToolName, entry: ToolConfig) -> anyhow::Result<HostExe
     };
     Ok(HostExecutable {
         path: executable,
-        args: args.unwrap_or_default(),
+        args,
         cwd,
         env: env
             .map(EnvConfig::into_iter)
@@ -779,10 +796,11 @@ fn host_executable(name: &ToolName, entry: ToolConfig) -> anyhow::Result<HostExe
 
 fn host_tools(
     config: Option<&BTreeMap<ToolName, ToolConfig>>,
+    run: &RunInfo,
 ) -> anyhow::Result<BTreeMap<ToolName, HostExecutable>> {
     let mut host_tools: BTreeMap<ToolName, HostExecutable> = BTreeMap::new();
     for (name, entry) in config.into_iter().flatten() {
-        let executable = host_executable(name, entry.clone())?;
+        let executable = host_executable(name, entry.clone(), run)?;
         host_tools.insert(name.clone(), executable);
     }
     Ok(host_tools)
@@ -945,8 +963,9 @@ impl Settings {
         .context("an include/exclude pattern is unparsable")?
         .map(Arc::new);
 
-        let host_tools = host_tools(config.tools.as_ref())?;
-        let mcp_tools = mcp_tools(config.mcp.as_ref())?;
+        let run = RunInfo::current(host_cwd)?;
+        let host_tools = host_tools(config.tools.as_ref(), &run)?;
+        let mcp_tools = mcp_tools(config.mcp.as_ref(), &run)?;
 
         let network = match config.http {
             Some(HttpConfig { enabled: false }) => None,

@@ -58,7 +58,7 @@ mcp:
   instructions: |
     Sandboxed shell over /home/ar/src/proj mounted at /work.
     Changes under /work persist to the host; /scratch is ephemeral.
-  enabled: [bash, read, lint]
+  enabled: [bash, read, lint, run_info]
   tools:
     lint:
       path: [cargo, clippy]
@@ -98,3 +98,11 @@ mcp:
       path: [cargo, fmt]
       cwd: /home/ar/src/proj
       description: Format the project. Takes no input.
+    run_info:
+      path:
+        - printf
+        - "exe: %s\npid: %s\ncwd: %s\n"
+        - "{{bxwrp_exe}}"
+        - "{{bxwrp_pid}}"
+        - "{{bxwrp_cwd}}"
+      description: Show the running bxwrp's executable, process ID and working directory.
