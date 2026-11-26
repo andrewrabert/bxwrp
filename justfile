@@ -23,8 +23,12 @@ fmt:
     cargo fmt --all
 
 clippy:
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # List outdated dependencies
 outdated:
     cargo outdated --root-deps-only
+
+# Install bxwrp from this checkout
+install:
+    cargo install --force --path crates/bxwrp
