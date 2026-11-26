@@ -1,11 +1,9 @@
 use std::borrow::Borrow;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
-use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
@@ -14,35 +12,18 @@ use rmcp::model::{
 };
 use rmcp::transport::stdio;
 use rmcp::{ServerHandler, ServiceExt, tool_handler};
-use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
 use crate::config::{McpTool, ParamSpec, RemainderSpec, Settings};
 use crate::host_tool::HostExecutable;
 use crate::host_tool::HostOutput;
-use crate::host_tool::ScriptInput;
 use crate::host_tool::ScriptOutput;
-use crate::host_tool::Written;
 
-pub async fn serve(sandbox: Box<dyn Backend>, settings: Settings) -> anyhow::Result<()> {
-    let service = Server::new(sandbox, settings).serve(stdio()).await?;
+pub async fn serve(_sandbox: Box<dyn Backend>, settings: Settings) -> anyhow::Result<()> {
+    let service = Server::new(settings).serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
-}
-
-async fn run(sandbox: &dyn Backend, command: &str, limit: usize) -> anyhow::Result<String> {
-    let result = sandbox
-        .exec_script(
-            command,
-            "bash",
-            Vec::new(),
-            ScriptInput::Closed,
-            ScriptOutput::Capture(limit),
-        )
-        .await?;
-    Ok(output_text(&result, limit))
 }
 
 fn output_text(result: &HostOutput, limit: usize) -> String {
@@ -81,175 +62,7 @@ fn tool_output(result: &HostOutput, limit: usize) -> CallToolResult {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(try_from = "String")]
-#[schemars(with = "String")]
-struct AbsolutePath(String);
-
-impl TryFrom<String> for AbsolutePath {
-    type Error = String;
-
-    fn try_from(path: String) -> Result<Self, Self::Error> {
-        if path.starts_with('/') {
-            Ok(Self(path))
-        } else {
-            Err(format!(
-                "file_path must be an absolute path, not relative: {path:?}"
-            ))
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(try_from = "Option<u64>")]
-#[schemars(with = "Option<u64>")]
-struct LineOffset(NonZeroU64);
-
-impl TryFrom<Option<u64>> for LineOffset {
-    type Error = String;
-
-    fn try_from(offset: Option<u64>) -> Result<Self, Self::Error> {
-        NonZeroU64::new(offset.unwrap_or(1))
-            .map(Self)
-            .ok_or_else(|| String::from("offset: line numbers start at 1"))
-    }
-}
-
-impl Default for LineOffset {
-    fn default() -> Self {
-        Self(NonZeroU64::MIN)
-    }
-}
-
-impl LineOffset {
-    fn is_start(&self) -> bool {
-        self.0 == NonZeroU64::MIN
-    }
-
-    fn skip(&self) -> usize {
-        usize::try_from(self.0.get() - 1).unwrap_or(usize::MAX)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(from = "Option<u64>")]
-#[schemars(with = "Option<u64>")]
-enum LineLimit {
-    Rest,
-    Lines(u64),
-}
-
-impl From<Option<u64>> for LineLimit {
-    fn from(limit: Option<u64>) -> Self {
-        limit.map_or(Self::Rest, Self::Lines)
-    }
-}
-
-impl LineLimit {
-    fn take(&self) -> usize {
-        match self {
-            Self::Rest => usize::MAX,
-            Self::Lines(count) => usize::try_from(*count).unwrap_or(usize::MAX),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(transparent)]
-struct OldText(String);
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(transparent)]
-struct NewText(String);
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(transparent)]
-struct ShellSource(String);
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(transparent)]
-struct FileContent(String);
-
-#[derive(Deserialize, JsonSchema)]
-struct BashArgs {
-    command: ShellSource,
-    #[allow(dead_code)]
-    description: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct ReadArgs {
-    file_path: AbsolutePath,
-    #[serde(default)]
-    offset: LineOffset,
-    #[serde(default)]
-    limit: LineLimit,
-}
-
-impl Default for LineLimit {
-    fn default() -> Self {
-        Self::from(None)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct WriteArgs {
-    file_path: AbsolutePath,
-    content: FileContent,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct EditArgs {
-    file_path: AbsolutePath,
-    old_string: OldText,
-    new_string: NewText,
-    #[serde(default)]
-    replace_all: bool,
-}
-
-enum ReplaceMode {
-    Single,
-    All,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(try_from = "EditArgs")]
-#[schemars(with = "EditArgs")]
-struct Replacement {
-    file_path: AbsolutePath,
-    old: OldText,
-    new: NewText,
-    mode: ReplaceMode,
-}
-
-impl TryFrom<EditArgs> for Replacement {
-    type Error = String;
-
-    fn try_from(args: EditArgs) -> Result<Self, Self::Error> {
-        if args.old_string.0 == args.new_string.0 {
-            return Err(String::from(
-                "No changes to make: old_string and new_string are exactly the same.",
-            ));
-        }
-        Ok(Self {
-            file_path: args.file_path,
-            old: args.old_string,
-            new: args.new_string,
-            mode: if args.replace_all {
-                ReplaceMode::All
-            } else {
-                ReplaceMode::Single
-            },
-        })
-    }
-}
-
 pub struct Server {
-    sandbox: Box<dyn Backend>,
     settings: Settings,
     tool_router: ToolRouter<Self>,
 }
@@ -310,109 +123,6 @@ impl Hash for Def {
 impl Borrow<str> for Def {
     fn borrow(&self) -> &str {
         self.name()
-    }
-}
-
-fn parse_arguments<T: serde::de::DeserializeOwned>(arguments: JsonObject) -> Result<T, String> {
-    serde_json::from_value(Value::Object(arguments)).map_err(|error| error.to_string())
-}
-
-fn typed<'a, T, F, Fut>(server: &'a Server, arguments: JsonObject, handler: F) -> CallFuture<'a>
-where
-    T: serde::de::DeserializeOwned + Send + 'a,
-    F: FnOnce(&'a Server, T) -> Fut + Send + 'a,
-    Fut: Future<Output = CallToolResult> + Send + 'a,
-{
-    Box::pin(async move {
-        match parse_arguments::<T>(arguments) {
-            Ok(args) => handler(server, args).await,
-            Err(message) => tool_error(message),
-        }
-    })
-}
-
-pub struct Bash;
-
-impl ToolDef for Bash {
-    fn name(&self) -> &str {
-        "bash"
-    }
-
-    fn attr(&self) -> Tool {
-        Tool::new(
-            self.name().to_owned(),
-            "Run a shell command. Standard output and standard error are \
-             returned together, followed by the exit code when it is nonzero. \
-             The bash and file tools share the same filesystem.",
-            schema_for_type::<BashArgs>(),
-        )
-    }
-
-    fn call<'a>(&'a self, server: &'a Server, arguments: JsonObject) -> CallFuture<'a> {
-        typed(server, arguments, Server::bash)
-    }
-}
-
-pub struct Read;
-
-impl ToolDef for Read {
-    fn name(&self) -> &str {
-        "read"
-    }
-
-    fn attr(&self) -> Tool {
-        Tool::new(
-            self.name().to_owned(),
-            "Read a text file with numbered lines. The path must be absolute. \
-             Use offset and limit to select a range of lines.",
-            schema_for_type::<ReadArgs>(),
-        )
-    }
-
-    fn call<'a>(&'a self, server: &'a Server, arguments: JsonObject) -> CallFuture<'a> {
-        typed(server, arguments, Server::read)
-    }
-}
-
-pub struct Write;
-
-impl ToolDef for Write {
-    fn name(&self) -> &str {
-        "write"
-    }
-
-    fn attr(&self) -> Tool {
-        Tool::new(
-            self.name().to_owned(),
-            "Write a text file. The path must be absolute, and missing parent \
-             directories are created automatically.",
-            schema_for_type::<WriteArgs>(),
-        )
-    }
-
-    fn call<'a>(&'a self, server: &'a Server, arguments: JsonObject) -> CallFuture<'a> {
-        typed(server, arguments, Server::write)
-    }
-}
-
-pub struct Edit;
-
-impl ToolDef for Edit {
-    fn name(&self) -> &str {
-        "edit"
-    }
-
-    fn attr(&self) -> Tool {
-        Tool::new(
-            self.name().to_owned(),
-            "Replace exact text in a file. By default the old text must occur \
-             exactly once; set replace_all to replace every occurrence.",
-            schema_for_type::<Replacement>(),
-        )
-    }
-
-    fn call<'a>(&'a self, server: &'a Server, arguments: JsonObject) -> CallFuture<'a> {
-        typed(server, arguments, Server::edit)
     }
 }
 
@@ -584,109 +294,14 @@ impl<'a> Call<'a> {
 }
 
 impl Server {
-    fn resolve(&self, path: &str) -> std::path::PathBuf {
-        bashkit::normalize_path(&self.settings.cwd.join(path))
-    }
-}
-
-impl Server {
-    fn new(sandbox: Box<dyn Backend>, mut settings: Settings) -> Self {
+    fn new(mut settings: Settings) -> Self {
         let mut tool_router = ToolRouter::new();
         for def in settings.take_mcp_tools() {
             tool_router.add_route(def.route());
         }
         Self {
-            sandbox,
             settings,
             tool_router,
-        }
-    }
-
-    async fn bash(&self, args: BashArgs) -> CallToolResult {
-        match run(
-            &*self.sandbox,
-            &args.command.0,
-            self.settings.max_output_bytes(),
-        )
-        .await
-        {
-            Ok(output) => success(output),
-            Err(e) => tool_error(e.to_string()),
-        }
-    }
-
-    async fn read(&self, args: ReadArgs) -> CallToolResult {
-        let path = self.resolve(&args.file_path.0);
-        let text = match self.sandbox.read_text(&path).await {
-            Ok(text) => text,
-            Err(error) => return tool_error(error.to_string()),
-        };
-        if text.is_empty() {
-            return tool_error("File exists but has empty contents.");
-        }
-        let whole_file = args.offset.is_start() && matches!(args.limit, LineLimit::Rest);
-        if whole_file {
-            let size = text.len();
-            let limit = self.settings.max_output_bytes();
-            if size > limit {
-                return tool_error(format!(
-                    "File content ({size} bytes) exceeds maximum allowed size \
-                     ({limit} bytes). Use offset and limit parameters to read \
-                     specific portions of the file, or search for specific \
-                     content instead of reading the whole file.",
-                ));
-            }
-        }
-        let numbered: Vec<String> = text
-            .lines()
-            .enumerate()
-            .skip(args.offset.skip())
-            .take(args.limit.take())
-            .map(|(i, line)| format!("{:>6}\t{}", i + 1, line))
-            .collect();
-        success(numbered.join("\n"))
-    }
-
-    async fn write(&self, args: WriteArgs) -> CallToolResult {
-        let path = self.resolve(&args.file_path.0);
-        match self.sandbox.write_text(&path, &args.content.0).await {
-            Ok(Written::Updated) => success(format!(
-                "The file {} has been updated successfully.",
-                path.display()
-            )),
-            Ok(Written::Created) => {
-                success(format!("File created successfully at: {}", path.display()))
-            }
-            Err(error) => tool_error(error.to_string()),
-        }
-    }
-
-    async fn edit(&self, edit: Replacement) -> CallToolResult {
-        let path = self.resolve(&edit.file_path.0);
-        let text = match self.sandbox.read_text(&path).await {
-            Ok(text) => text,
-            Err(error) => return tool_error(error.to_string()),
-        };
-        let count = text.matches(&edit.old.0).count();
-        if count == 0 {
-            return tool_error("String to replace not found in file.");
-        }
-        if let (ReplaceMode::Single, 2..) = (&edit.mode, count) {
-            return tool_error(format!(
-                "Found {count} matches of the string to replace, but \
-                 replace_all is false. To replace all occurrences, set \
-                 replace_all to true. To replace only one occurrence, \
-                 please provide more context to uniquely identify the \
-                 instance."
-            ));
-        }
-        let updated = text.replace(&edit.old.0, &edit.new.0);
-        match self.sandbox.write_text(&path, &updated).await {
-            Ok(_) => success(format!(
-                "The file {} has been updated successfully.",
-                path.display()
-            )),
-            Err(error) => tool_error(error.to_string()),
         }
     }
 }

@@ -2,7 +2,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use bxwrp::bridge::{BRIDGE_ENV, shim};
-use bxwrp::cli::{Cli, ConfigAction, Mode, Options};
+use bxwrp::cli::{BashkitTool, Cli, ConfigAction, Mode, Options};
 use bxwrp::config::{Config, Host, ToolName};
 use bxwrp::host_tool::{ScriptInput, ScriptOutput};
 use bxwrp::mcp;
@@ -88,7 +88,7 @@ impl ShellMain {
         let host = Host::load(&[])?;
         install_log_subscriber();
         let settings = host.resolve(Config::default())?;
-        let session = session_path(std::env::var_os("BXWRP_SESSION").map(PathBuf::from))?;
+        let session = session_path(std::env::var_os("BXWRP_BASHKIT_SESSION").map(PathBuf::from))?;
         let target = if self.args.is_empty() {
             stdin_script_target(self.shell)?
         } else {
@@ -107,6 +107,7 @@ impl CliMain {
     fn main() -> anyhow::Result<()> {
         let cli = Cli::read();
         match cli.mode {
+            Mode::Bashkit { tool } => bashkit_main(tool, cli.options),
             Mode::Config { action } => config_main(action, cli.options),
             Mode::Exec { args } => shell_main(Some(args), cli.options),
             Mode::Mcp => shell_main(None, cli.options),
@@ -147,7 +148,7 @@ fn config_main(action: ConfigAction, options: Options) -> anyhow::Result<()> {
 fn shell_main(exec: Option<Vec<String>>, mut options: Options) -> anyhow::Result<()> {
     let host = Host::load(&options.config)?;
     install_log_subscriber();
-    let session = session_path(options.session.take())?;
+    let session = session_path(options.bashkit_session.take())?;
     let overlay = options.into_config()?;
     let settings = host.resolve(overlay)?;
     let target = match exec {
@@ -162,6 +163,90 @@ fn shell_main(exec: Option<Vec<String>>, mut options: Options) -> anyhow::Result
         }
     };
     run(target, settings, session)
+}
+
+fn bashkit_main(tool: BashkitTool, mut options: Options) -> anyhow::Result<()> {
+    if let BashkitTool::Bash { .. } = tool {
+        let target = stdin_script_target(BASH)?;
+        let host = Host::load(&options.config)?;
+        install_log_subscriber();
+        let session = session_path(options.bashkit_session.take())?;
+        let settings = host.resolve(options.into_config()?)?;
+        return run(target, settings, session);
+    }
+    let content = match &tool {
+        BashkitTool::Write { .. } => Some(stdin_text("write")?),
+        _ => None,
+    };
+    let host = Host::load(&options.config)?;
+    install_log_subscriber();
+    let session = session_path(options.bashkit_session.take())?;
+    let settings = host.resolve(options.into_config()?)?;
+    let resolve = |path: &str| bashkit::normalize_path(&settings.cwd().join(path));
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let sandbox = bxwrp::backend::new(&settings, session).await?;
+        match tool {
+            BashkitTool::Bash { .. } => Ok(()),
+            BashkitTool::Read {
+                offset,
+                limit,
+                file_path,
+            } => {
+                let text = sandbox.read_text(&resolve(&file_path)).await?;
+                let mut stdout = std::io::stdout().lock();
+                if offset.get() == 1 && limit.is_none() {
+                    stdout.write_all(text.as_bytes())?;
+                } else {
+                    let skip = usize::try_from(offset.get() - 1).unwrap_or(usize::MAX);
+                    let take = limit.map_or(usize::MAX, |limit| {
+                        usize::try_from(limit).unwrap_or(usize::MAX)
+                    });
+                    for line in text.lines().skip(skip).take(take) {
+                        writeln!(stdout, "{line}")?;
+                    }
+                }
+                Ok(())
+            }
+            BashkitTool::Write { file_path } => {
+                sandbox
+                    .write_text(&resolve(&file_path), &content.unwrap_or_default())
+                    .await?;
+                Ok(())
+            }
+            BashkitTool::Edit {
+                old,
+                new,
+                replace_all,
+                file_path,
+            } => {
+                anyhow::ensure!(old != new, "edit: --old and --new are the same");
+                let path = resolve(&file_path);
+                let text = sandbox.read_text(&path).await?;
+                let count = text.matches(&old).count();
+                anyhow::ensure!(count > 0, "edit: --old not found in {}", path.display());
+                anyhow::ensure!(
+                    replace_all || count == 1,
+                    "edit: --old occurs {count} times in {}; pass --replace-all",
+                    path.display()
+                );
+                sandbox.write_text(&path, &text.replace(&old, &new)).await?;
+                Ok(())
+            }
+        }
+    })
+}
+
+fn stdin_text(tool: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !std::io::stdin().is_terminal(),
+        "bashkit {tool}: pipe input on stdin"
+    );
+    let bytes = match read_stdin()? {
+        ScriptInput::Closed => Vec::new(),
+        ScriptInput::Bytes(bytes) => bytes,
+    };
+    String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("bashkit {tool}: stdin is not valid UTF-8"))
 }
 
 fn session_path(path: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {

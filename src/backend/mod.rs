@@ -59,7 +59,7 @@ pub async fn new(
 ) -> anyhow::Result<Box<dyn Backend>> {
     anyhow::ensure!(
         session.is_none() || settings.backend() == Kind::Bashkit,
-        "--session is only supported by the bashkit backend"
+        "--bashkit-session is only supported by the bashkit backend"
     );
     match settings.backend() {
         Kind::Bashkit => Ok(Box::new(Bashkit::new(settings, session).await?)),

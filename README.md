@@ -10,6 +10,7 @@ Supports [bashkit](https://bashkit.sh), [bubblewrap](https://github.com/containe
 Usage: bxwrp [OPTIONS] <COMMAND>
 
 Commands:
+  bashkit  Run a bashkit sandbox tool
   config
   exec
   mcp
@@ -17,7 +18,7 @@ Commands:
 
 Options:
       --config <PATH>
-      --session <PATH>                             [env: BXWRP_SESSION=]
+      --bashkit-session <PATH>                     [env: BXWRP_BASHKIT_SESSION=]
       --backend <BACKEND>                          [possible values: bashkit, bwrap, seatbelt]
       --exclude <PATTERN>
       --include <PATTERN>

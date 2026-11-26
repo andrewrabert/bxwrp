@@ -29,6 +29,11 @@ pub enum Mode {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    #[command(about = "Run a bashkit sandbox tool")]
+    Bashkit {
+        #[command(subcommand)]
+        tool: BashkitTool,
+    },
     Exec {
         #[arg(
             value_name = "ARG",
@@ -38,6 +43,60 @@ pub enum Mode {
         args: Vec<String>,
     },
     Mcp,
+}
+
+#[derive(clap::Subcommand)]
+pub enum BashkitTool {
+    #[command(about = "Run a shell command read from standard input")]
+    Bash {
+        #[arg(long, value_name = "TEXT", help = "What the command does")]
+        description: Option<String>,
+    },
+    #[command(about = "Read a text file")]
+    Read {
+        #[arg(
+            long,
+            value_name = "N",
+            default_value = "1",
+            help = "First line to read"
+        )]
+        offset: std::num::NonZeroU64,
+
+        #[arg(long, value_name = "N", help = "Number of lines to read")]
+        limit: Option<u64>,
+
+        #[arg(help = "Path of the file")]
+        file_path: String,
+    },
+    #[command(about = "Write standard input to a text file")]
+    Write {
+        #[arg(help = "Path of the file")]
+        file_path: String,
+    },
+    #[command(about = "Replace exact text in a file")]
+    Edit {
+        #[arg(
+            long,
+            value_name = "TEXT",
+            allow_hyphen_values = true,
+            help = "Exact text to replace"
+        )]
+        old: String,
+
+        #[arg(
+            long,
+            value_name = "TEXT",
+            allow_hyphen_values = true,
+            help = "Replacement text"
+        )]
+        new: String,
+
+        #[arg(long, help = "Replace every occurrence")]
+        replace_all: bool,
+
+        #[arg(help = "Path of the file")]
+        file_path: String,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -60,11 +119,11 @@ pub struct Options {
     #[arg(
         long,
         global = true,
-        env = "BXWRP_SESSION",
+        env = "BXWRP_BASHKIT_SESSION",
         value_parser = OsStringValueParser::new().map(PathBuf::from),
         value_name = "PATH"
     )]
-    pub session: Option<PathBuf>,
+    pub bashkit_session: Option<PathBuf>,
 
     #[arg(long, global = true, value_enum, value_name = "BACKEND")]
     pub backend: Option<crate::backend::Kind>,

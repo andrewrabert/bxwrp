@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 
 use crate::host_tool::HostExecutable;
-use crate::mcp::{Bash, Def, Edit, Invocation, Read, Write};
+use crate::mcp::{Def, Invocation};
 use crate::mount::PathFilter;
 use crate::template::{ArgsTemplate, RunInfo};
 
@@ -642,22 +642,10 @@ pub struct RemainderSpec {
 }
 
 fn mcp_tools(config: Option<&McpConfig>, run: &RunInfo) -> anyhow::Result<Vec<Def>> {
-    let mut available: HashSet<Def> = [
-        Def::new(Bash),
-        Def::new(Read),
-        Def::new(Write),
-        Def::new(Edit),
-    ]
-    .into_iter()
-    .collect();
+    let mut available: HashSet<Def> = HashSet::new();
     let stated = config.and_then(|mcp| mcp.tools.as_ref());
     for (name, entry) in stated.into_iter().flatten() {
-        let def = Def::new(Invocation::new(resolve_tool(name, entry, run)?));
-        anyhow::ensure!(
-            available.insert(def),
-            "mcp.tools: {} shadows a built-in tool",
-            name.as_ref()
-        );
+        available.insert(Def::new(Invocation::new(resolve_tool(name, entry, run)?)));
     }
     let Some(enabled) = config.and_then(|mcp| mcp.enabled.as_ref()) else {
         return Ok(available.into_iter().collect());
@@ -672,11 +660,7 @@ fn mcp_tools(config: Option<&McpConfig>, run: &RunInfo) -> anyhow::Result<Vec<De
         .collect()
 }
 
-fn resolve_tool(
-    name: &ToolName,
-    entry: &McpToolConfig,
-    run: &RunInfo,
-) -> anyhow::Result<McpTool> {
+fn resolve_tool(name: &ToolName, entry: &McpToolConfig, run: &RunInfo) -> anyhow::Result<McpTool> {
     let (path, fixed_args) = match entry.path.clone() {
         McpToolPath::Program(path) => (path, Vec::new()),
         McpToolPath::Argv(argv) => {
@@ -707,9 +691,8 @@ fn resolve_tool(
             name.as_ref(),
         );
         let context = || format!("tool {}: arg {param_name}", name.as_ref());
-        let default =
-            ArgsTemplate::new(param.default.clone().unwrap_or_default(), run)
-                .with_context(context)?;
+        let default = ArgsTemplate::new(param.default.clone().unwrap_or_default(), run)
+            .with_context(context)?;
         anyhow::ensure!(
             !default.takes_value(),
             "tool {}: arg {param_name}: default holds {{{{ value }}}} \
@@ -1032,6 +1015,11 @@ impl Settings {
 
     pub(crate) const fn max_input_bytes(&self) -> u64 {
         self.max_input_bytes
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     #[must_use]
