@@ -3,10 +3,31 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
-use crate::config::{Layer, MountMode, Settings};
-use crate::mount::{Entry, PathFilter, Visibility};
+use crate::config::{Layer, MountMode, Sandbox};
+use crate::filter::PathFilter;
+use crate::host::Located;
 
 pub const TMP: &str = "/tmp";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Dir,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Shown,
+    Hidden,
+}
+
+const fn visibility(hidden: bool) -> Visibility {
+    if hidden {
+        Visibility::Hidden
+    } else {
+        Visibility::Shown
+    }
+}
 
 #[derive(Clone)]
 pub enum Filter {
@@ -17,15 +38,16 @@ pub enum Filter {
 impl Filter {
     #[must_use]
     pub fn of_layer(layer: &Layer) -> Self {
-        match &layer.filter {
-            Some(filter) => Self::By(Arc::clone(filter)),
-            None => Self::Unfiltered,
-        }
+        Self::of(layer.filter.as_ref())
     }
 
     #[must_use]
-    pub fn of_view(settings: &Settings) -> Self {
-        match &settings.filter {
+    pub fn of_view(sandbox: &Sandbox) -> Self {
+        Self::of(sandbox.filter.as_ref())
+    }
+
+    fn of(filter: Option<&Arc<PathFilter>>) -> Self {
+        match filter {
             Some(filter) => Self::By(Arc::clone(filter)),
             None => Self::Unfiltered,
         }
@@ -35,7 +57,7 @@ impl Filter {
     pub fn visibility(&self, path: &Path, entry: Entry) -> Visibility {
         match self {
             Self::Unfiltered => Visibility::Shown,
-            Self::By(filter) => filter.visibility(path, entry),
+            Self::By(filter) => visibility(filter.hidden(path, entry == Entry::Dir)),
         }
     }
 
@@ -43,32 +65,30 @@ impl Filter {
     pub fn own_visibility(&self, path: &Path, entry: Entry) -> Visibility {
         match self {
             Self::Unfiltered => Visibility::Shown,
-            Self::By(filter) => filter.own_visibility(path, entry),
+            Self::By(filter) => visibility(filter.own_hidden(path, entry == Entry::Dir)),
         }
     }
 }
 
 pub enum Served {
-    Dir { host: PathBuf, mode: MountMode },
-    File { host: PathBuf, mode: MountMode },
-    Removed(Removal),
-}
-
-pub enum Removal {
-    Dir,
-    File,
-    Nothing,
+    Dir {
+        host: PathBuf,
+        mode: MountMode,
+    },
+    File {
+        host: PathBuf,
+        mode: MountMode,
+    },
+    /// `shadowed` is what the view showed at the target before the removal.
+    Removed {
+        shadowed: Option<Entry>,
+    },
 }
 
 pub struct Resolved {
     pub target: PathBuf,
     pub served: Served,
     pub filter: Filter,
-}
-
-pub enum Location {
-    Host { path: PathBuf, mode: MountMode },
-    Unmapped,
 }
 
 #[must_use]
@@ -93,12 +113,25 @@ impl View {
         });
     }
 
+    /// What the view shows at `vfs` on the host, if it exists there.
     #[must_use]
-    pub fn locate(&self, tmp: Option<&Path>, vfs: &Path) -> Location {
+    pub fn shown(&self, tmp: Option<&Path>, vfs: &Path) -> Option<Entry> {
+        match self.locate(tmp, vfs) {
+            Located::Host { path, .. } => match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => Some(Entry::Dir),
+                Ok(_) => Some(Entry::File),
+                Err(_) => None,
+            },
+            Located::Unmapped => None,
+        }
+    }
+
+    #[must_use]
+    pub fn locate(&self, tmp: Option<&Path>, vfs: &Path) -> Located {
         if let Some(tmp) = tmp
             && let Ok(rest) = vfs.strip_prefix(TMP)
         {
-            return Location::Host {
+            return Located::Host {
                 path: tmp.join(rest),
                 mode: MountMode::ReadWrite,
             };
@@ -110,27 +143,27 @@ impl View {
                         let path = host.join(rest);
                         let within = Path::new("/").join(rest);
                         return match layer.filter.visibility(&within, entry_of(&path)) {
-                            Visibility::Shown => Location::Host { path, mode: *mode },
-                            Visibility::Hidden => Location::Unmapped,
+                            Visibility::Shown => Located::Host { path, mode: *mode },
+                            Visibility::Hidden => Located::Unmapped,
                         };
                     }
                 }
                 Served::File { host, mode } => {
                     if vfs == layer.target {
-                        return Location::Host {
+                        return Located::Host {
                             path: host.clone(),
                             mode: *mode,
                         };
                     }
                 }
-                Served::Removed(_) => {
+                Served::Removed { .. } => {
                     if vfs.starts_with(&layer.target) {
-                        return Location::Unmapped;
+                        return Located::Unmapped;
                     }
                 }
             }
         }
-        Location::Unmapped
+        Located::Unmapped
     }
 }
 
@@ -141,68 +174,12 @@ pub fn scratch_dir() -> anyhow::Result<tempfile::TempDir> {
         .context("a sandbox scratch directory")
 }
 
-pub async fn read_located(location: Location, vfs: &Path) -> anyhow::Result<String> {
-    let Location::Host { path: host, .. } = location else {
-        anyhow::bail!("{}: outside every mount", vfs.display());
-    };
-    let meta = tokio::fs::metadata(&host)
-        .await
-        .map_err(|_| anyhow::anyhow!("File does not exist."))?;
-    anyhow::ensure!(
-        !meta.is_dir(),
-        "Illegal operation on a directory: {}",
-        vfs.display()
-    );
-    let bytes = tokio::fs::read(&host).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-pub async fn write_located(
-    location: Location,
-    vfs: &Path,
-    content: &str,
-) -> anyhow::Result<crate::host_tool::Written> {
-    use crate::host_tool::Written;
-
-    let Location::Host { path: host, mode } = location else {
-        anyhow::bail!("{}: outside every mount", vfs.display());
-    };
-    anyhow::ensure!(
-        mode == MountMode::ReadWrite,
-        "{}: read-only mount",
-        vfs.display()
-    );
-    let existing = tokio::fs::metadata(&host).await.ok();
-    if let Some(meta) = &existing {
-        anyhow::ensure!(
-            !meta.is_dir(),
-            "Illegal operation on a directory: {}",
-            vfs.display()
-        );
-    }
-    if let Some(parent) = host.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&host, content).await?;
-    Ok(if existing.is_some() {
-        Written::Updated
-    } else {
-        Written::Created
-    })
-}
-
-pub fn text(path: &Path) -> anyhow::Result<String> {
-    path.to_str()
-        .map(str::to_string)
-        .with_context(|| format!("{}: only UTF-8 paths can be sandboxed", path.display()))
-}
-
-pub enum Descend {
+enum Descend {
     Yes,
     No,
 }
 
-pub fn walk(
+fn walk(
     host: &Path,
     rel: &Path,
     visit: &mut impl FnMut(&Path, Entry) -> anyhow::Result<Descend>,
@@ -232,11 +209,12 @@ pub enum Fate {
     Absent,
 }
 
+/// Walks `host`, calling `hide` with the target path of every entry whose fate is hidden.
 pub fn shape(
     fate: impl Fn(&Path, Entry) -> Fate,
     host: &Path,
     target: &Path,
-    hide: &mut impl FnMut(Entry, &Path) -> anyhow::Result<()>,
+    hide: &mut impl FnMut(Entry, &Path),
 ) -> anyhow::Result<()> {
     walk(
         host,
@@ -244,10 +222,29 @@ pub fn shape(
         &mut |rel, entry| match fate(rel, entry) {
             Fate::Shown => Ok(Descend::Yes),
             Fate::Hidden => {
-                hide(entry, &target.join(rel))?;
+                hide(entry, &target.join(rel));
                 Ok(Descend::No)
             }
             Fate::Absent => Ok(Descend::No),
         },
     )
+}
+
+/// The fate of a path under a layer's own filter and then the view-wide one.
+pub fn judge(own: &Filter, global: &Filter, target: &Path, rel: &Path, entry: Entry) -> Fate {
+    match own.own_visibility(&Path::new("/").join(rel), entry) {
+        Visibility::Hidden => Fate::Absent,
+        Visibility::Shown => match global.own_visibility(&target.join(rel), entry) {
+            Visibility::Shown => Fate::Shown,
+            Visibility::Hidden => Fate::Hidden,
+        },
+    }
+}
+
+/// The fate of a path under a layer's own filter.
+pub fn own_fate(own: &Filter, rel: &Path, entry: Entry) -> Fate {
+    match own.own_visibility(&Path::new("/").join(rel), entry) {
+        Visibility::Shown => Fate::Shown,
+        Visibility::Hidden => Fate::Hidden,
+    }
 }

@@ -6,6 +6,8 @@ use bashkit::{
     normalize_path,
 };
 
+use crate::PathFilter;
+
 const ENOENT: i32 = 2;
 
 fn absent() -> bashkit::Error {
@@ -261,93 +263,13 @@ impl FileSystem for MountTable {
         fs.set_modified_time(&path, time).await
     }
 }
-
-pub struct PathFilter {
-    exclude: ignore::gitignore::Gitignore,
-    include: Option<ignore::gitignore::Gitignore>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Entry {
-    Dir,
-    File,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Visibility {
-    Shown,
-    Hidden,
-}
-
-impl PathFilter {
-    pub fn new(exclude: &[String], include: &[String]) -> anyhow::Result<Option<Self>> {
-        if exclude.is_empty() && include.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            exclude: compile(exclude)?,
-            include: if include.is_empty() {
-                None
-            } else {
-                Some(compile(include)?)
-            },
-        }))
-    }
-
-    pub(crate) fn visibility(&self, path: &Path, entry: Entry) -> Visibility {
-        if self.hidden(path, matches!(entry, Entry::Dir)) {
-            Visibility::Hidden
-        } else {
-            Visibility::Shown
-        }
-    }
-
-    pub(crate) fn own_visibility(&self, path: &Path, entry: Entry) -> Visibility {
-        let is_dir = matches!(entry, Entry::Dir);
-        if path != Path::new("/") && self.exclude.matched(path, is_dir).is_ignore() {
-            return Visibility::Hidden;
-        }
-        match &self.include {
-            Some(include) if !is_dir && !include.matched(path, false).is_ignore() => {
-                Visibility::Hidden
-            }
-            _ => Visibility::Shown,
-        }
-    }
-
-    fn hidden(&self, path: &Path, is_dir: bool) -> bool {
-        if path == Path::new("/") {
-            return false;
-        }
-        if self
-            .exclude
-            .matched_path_or_any_parents(path, is_dir)
-            .is_ignore()
-        {
-            return true;
-        }
-        match &self.include {
-            Some(include) if !is_dir => !include.matched(path, false).is_ignore(),
-            _ => false,
-        }
-    }
-}
-
-fn compile(patterns: &[String]) -> anyhow::Result<ignore::gitignore::Gitignore> {
-    let mut builder = ignore::gitignore::GitignoreBuilder::new("/");
-    for pattern in patterns {
-        builder.add_line(None, pattern)?;
-    }
-    Ok(builder.build()?)
-}
-
 pub struct FilterFs {
     inner: Arc<dyn FileSystem>,
-    filter: Arc<PathFilter>,
+    filter: Arc<dyn PathFilter>,
 }
 
 impl FilterFs {
-    pub fn new(inner: Arc<dyn FileSystem>, filter: Arc<PathFilter>) -> Self {
+    pub fn new(inner: Arc<dyn FileSystem>, filter: Arc<dyn PathFilter>) -> Self {
         Self { inner, filter }
     }
 

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use bxwrp::bridge::{BRIDGE_ENV, shim};
 use bxwrp::cli::{BashkitTool, Cli, ConfigAction, Mode, Options};
-use bxwrp::config::{Config, Host, ToolName};
-use bxwrp::host_tool::{ScriptInput, ScriptOutput};
+use bxwrp::config::{Config, Host, ToolName, normalize_path};
+use bxwrp::host::{ScriptInput, ScriptOutput};
 use bxwrp::mcp;
 
 const SH: &str = "sh";
@@ -182,7 +182,7 @@ fn bashkit_main(tool: BashkitTool, mut options: Options) -> anyhow::Result<()> {
     install_log_subscriber();
     let session = session_path(options.bashkit_session.take())?;
     let settings = host.resolve(options.into_config()?)?;
-    let resolve = |path: &str| bashkit::normalize_path(&settings.cwd().join(path));
+    let resolve = |path: &str| normalize_path(&settings.cwd().join(path));
     tokio::runtime::Runtime::new()?.block_on(async {
         let sandbox = bxwrp::backend::new(&settings, session).await?;
         match tool {

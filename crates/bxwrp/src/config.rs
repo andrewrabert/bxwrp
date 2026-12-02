@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
-use crate::host_tool::HostExecutable;
+use crate::filter::PathFilter;
+use crate::host::HostExecutable;
 use crate::mcp::{Def, Invocation};
-use crate::mount::PathFilter;
 use crate::template::{ArgsTemplate, RunInfo};
 
 const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
@@ -105,18 +105,6 @@ impl From<ToolPath> for String {
             ToolPath::Path(path) => path.display().to_string(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Http {
-    Disabled,
-    Enabled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountMode {
-    ReadOnly,
-    ReadWrite,
 }
 
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -575,7 +563,7 @@ impl Config {
         let base_dir = canonical.parent().unwrap_or(Path::new("."));
         let mut config = Self::default();
         for entry in included.into_iter().flatten() {
-            let entry = bashkit::normalize_path(&base_dir.join(entry));
+            let entry = normalize_path(&base_dir.join(entry));
             let layer = Self::load_inner(&entry, loading)
                 .with_context(|| format!("{}: include", path.display()))?;
             config = config.merge(layer);
@@ -597,6 +585,22 @@ impl Config {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Http {
+    /// `http.enabled: false`
+    Disabled,
+    /// `http` left unset
+    Unset,
+    /// `http.enabled: true`
+    Enabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountMode {
+    ReadOnly,
+    ReadWrite,
+}
+
 pub struct Layer {
     pub target: PathBuf,
     pub source: Source,
@@ -608,6 +612,40 @@ pub enum Source {
     HostFile { host: PathBuf, mode: MountMode },
     Memory { mode: MountMode },
     Remove,
+}
+
+/// The sandbox a run asks for, before a backend shapes it.
+pub struct Sandbox {
+    pub cwd: PathBuf,
+    pub username: String,
+    pub hostname: String,
+    pub env: Vec<(String, String)>,
+    pub http: Http,
+    pub max_input_bytes: u64,
+    pub max_output_bytes: usize,
+    pub command_not_found: String,
+    pub host_tools: BTreeMap<ToolName, HostExecutable>,
+    /// Applied in order, each replacing everything under its target.
+    pub layers: Vec<Layer>,
+    pub filter: Option<Arc<PathFilter>>,
+}
+
+/// Resolves `.` and `..` lexically into an absolute path.
+#[must_use]
+pub fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normal = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => normal.push(name),
+            Component::ParentDir => {
+                normal.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    normal
 }
 
 #[derive(Clone)]
@@ -895,31 +933,12 @@ fn mount_layers(
 
 pub struct Settings {
     backend: crate::backend::Kind,
-
-    #[cfg(not(target_os = "android"))]
-    http: Http,
-
-    username: String,
-    hostname: String,
-    env: EnvConfig,
-    network: Option<bashkit::NetworkAllowlist>,
-    max_input_bytes: u64,
-    max_output_bytes: u64,
     instructions: Option<String>,
-    command_not_found: String,
-    host_tools: BTreeMap<ToolName, HostExecutable>,
     mcp_tools: Vec<Def>,
-    pub(crate) cwd: PathBuf,
-    pub(crate) layers: Vec<Layer>,
-    pub(crate) filter: Option<Arc<PathFilter>>,
+    sandbox: Sandbox,
 }
 
 impl Settings {
-    #[must_use]
-    pub fn network(&self) -> Option<bashkit::NetworkAllowlist> {
-        self.network.clone()
-    }
-
     fn resolve(config: Config, host_cwd: &Path) -> anyhow::Result<Self> {
         let config_value = minijinja::Value::from(minijinja::value::Serde(&config));
         let command_not_found = crate::template::render_message(
@@ -930,7 +949,7 @@ impl Settings {
             &config_value,
         )
         .context("command_not_found")?;
-        let vfs_path = |path: &Path| bashkit::normalize_path(&host_cwd.join(path));
+        let vfs_path = |path: &Path| normalize_path(&host_cwd.join(path));
         let cwd = vfs_path(config.cwd.as_deref().unwrap_or(Path::new(".")));
         let paths = config.paths.as_ref();
         let layers = mount_layers(paths, vfs_path)?;
@@ -950,43 +969,36 @@ impl Settings {
         let host_tools = host_tools(config.tools.as_ref(), &run)?;
         let mcp_tools = mcp_tools(config.mcp.as_ref(), &run)?;
 
-        let network = match config.http {
-            Some(HttpConfig { enabled: false }) => None,
-            Some(HttpConfig { enabled: true }) => {
-                Some(bashkit::NetworkAllowlist::allow_all().block_private_ips(true))
-            }
-            None => Some(bashkit::NetworkAllowlist::new().block_private_ips(true)),
-        };
-
-        #[cfg(not(target_os = "android"))]
         let http = match config.http {
+            Some(HttpConfig { enabled: false }) => Http::Disabled,
             Some(HttpConfig { enabled: true }) => Http::Enabled,
-            Some(HttpConfig { enabled: false }) | None => Http::Disabled,
+            None => Http::Unset,
         };
+        let max_output_bytes = config
+            .limits
+            .and_then(|limits| limits.max_output_bytes)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
 
         Ok(Self {
             backend: config.backend.unwrap_or_default(),
-            #[cfg(not(target_os = "android"))]
-            http,
-            username: config.username.unwrap_or_else(|| SANDBOX_USERNAME.into()),
-            hostname: config.hostname.unwrap_or_else(|| SANDBOX_HOSTNAME.into()),
-            env: config.env.unwrap_or_default(),
-            network,
-            max_input_bytes: config
-                .limits
-                .and_then(|limits| limits.max_input_bytes)
-                .unwrap_or(DEFAULT_MAX_INPUT_BYTES),
-            max_output_bytes: config
-                .limits
-                .and_then(|limits| limits.max_output_bytes)
-                .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
             instructions: config.mcp.and_then(|mcp| mcp.instructions),
-            command_not_found,
-            host_tools,
             mcp_tools,
-            cwd,
-            layers,
-            filter,
+            sandbox: Sandbox {
+                cwd,
+                username: config.username.unwrap_or_else(|| SANDBOX_USERNAME.into()),
+                hostname: config.hostname.unwrap_or_else(|| SANDBOX_HOSTNAME.into()),
+                env: config.env.unwrap_or_default().into_iter().collect(),
+                http,
+                max_input_bytes: config
+                    .limits
+                    .and_then(|limits| limits.max_input_bytes)
+                    .unwrap_or(DEFAULT_MAX_INPUT_BYTES),
+                max_output_bytes: usize::try_from(max_output_bytes).unwrap_or(usize::MAX),
+                command_not_found,
+                host_tools,
+                layers,
+                filter,
+            },
         })
     }
 
@@ -994,45 +1006,26 @@ impl Settings {
         self.backend
     }
 
-    #[cfg(not(target_os = "android"))]
-    pub(crate) const fn http(&self) -> Http {
-        self.http
-    }
-
-    pub(crate) fn username(&self) -> &str {
-        &self.username
-    }
-
-    pub(crate) fn hostname(&self) -> &str {
-        &self.hostname
-    }
-
-    pub(crate) fn env(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.env
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-    }
-
-    pub(crate) const fn max_input_bytes(&self) -> u64 {
-        self.max_input_bytes
+    #[must_use]
+    pub const fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
     }
 
     #[must_use]
     pub fn cwd(&self) -> &Path {
-        &self.cwd
+        &self.sandbox.cwd
     }
 
     #[must_use]
-    pub fn max_output_bytes(&self) -> usize {
-        usize::try_from(self.max_output_bytes).unwrap_or(usize::MAX)
-    }
-
-    pub(crate) fn builtins(&self) -> impl Iterator<Item = (&ToolName, &HostExecutable)> {
-        self.host_tools.iter()
+    pub const fn max_output_bytes(&self) -> usize {
+        self.sandbox.max_output_bytes
     }
 
     pub fn host_tool_names(&self) -> impl Iterator<Item = &str> {
-        self.host_tools.keys().map(std::convert::AsRef::as_ref)
+        self.sandbox
+            .host_tools
+            .keys()
+            .map(std::convert::AsRef::as_ref)
     }
 
     pub fn take_mcp_tools(&mut self) -> Vec<Def> {
@@ -1042,10 +1035,5 @@ impl Settings {
     #[must_use]
     pub fn instructions(&self) -> Option<&str> {
         self.instructions.as_deref()
-    }
-
-    #[must_use]
-    pub fn command_not_found(&self) -> &str {
-        &self.command_not_found
     }
 }

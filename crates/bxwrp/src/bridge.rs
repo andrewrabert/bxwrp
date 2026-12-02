@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::UnixListener;
 
 use crate::config::ToolName;
-use crate::host_tool::{FAILURE_EXIT_CODE, HostExecutable};
+use crate::host::{FAILURE_EXIT_CODE, HostExecutable};
 
 const REQUEST_LIMIT: u64 = 64 * 1024;
 

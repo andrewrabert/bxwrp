@@ -488,7 +488,9 @@ version = "0.1.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
- "bashkit",
+ "bxwrp-bashkit",
+ "bxwrp-bwrap",
+ "bxwrp-seatbelt",
  "clap",
  "etcetera",
  "ignore",
@@ -505,6 +507,30 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vergen-gix",
+]
+
+[[package]]
+name = "bxwrp-bashkit"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "bashkit",
+ "tokio",
+]
+
+[[package]]
+name = "bxwrp-bwrap"
+version = "0.1.0-dev"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "bxwrp-seatbelt"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "tokio",
 ]
 
 [[package]]

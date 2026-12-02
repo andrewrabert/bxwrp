@@ -3,15 +3,13 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 
 use crate::config::Settings;
-use crate::host_tool::{HostOutput, ScriptInput, ScriptOutput, Written};
+use crate::host::{HostOutput, ScriptInput, ScriptOutput, Written};
 
 mod bashkit;
 #[cfg(target_os = "linux")]
 mod bwrap;
 #[cfg(target_os = "macos")]
 mod seatbelt;
-
-use self::bashkit::Bashkit;
 
 #[derive(
     Debug,
@@ -61,11 +59,12 @@ pub async fn new(
         session.is_none() || settings.backend() == Kind::Bashkit,
         "--bashkit-session is only supported by the bashkit backend"
     );
+    let sandbox = settings.sandbox();
     match settings.backend() {
-        Kind::Bashkit => Ok(Box::new(Bashkit::new(settings, session).await?)),
+        Kind::Bashkit => Ok(Box::new(bashkit::Bashkit::new(sandbox, session).await?)),
         #[cfg(target_os = "linux")]
-        Kind::Bwrap => Ok(Box::new(bwrap::Bwrap::new(settings).await?)),
+        Kind::Bwrap => Ok(Box::new(bwrap::Bwrap::new(sandbox)?)),
         #[cfg(target_os = "macos")]
-        Kind::Seatbelt => Ok(Box::new(seatbelt::Seatbelt::new(settings).await?)),
+        Kind::Seatbelt => Ok(Box::new(seatbelt::Seatbelt::new(sandbox)?)),
     }
 }

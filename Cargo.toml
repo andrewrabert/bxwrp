@@ -31,6 +31,9 @@ bashkit = { version = "0.21", features = [
     "logging",
     "bot-auth",
 ] }
+bxwrp-bashkit = { path = "crates/bxwrp-bashkit" }
+bxwrp-bwrap = { path = "crates/bxwrp-bwrap" }
+bxwrp-seatbelt = { path = "crates/bxwrp-seatbelt" }
 clap = { version = "4", features = ["derive", "env"] }
 etcetera = "0.11"
 ignore = "0.4"

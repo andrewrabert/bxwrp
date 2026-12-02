@@ -1,0 +1,12 @@
+[package]
+name = "bxwrp-bwrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs commands under bubblewrap (Linux)"
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true

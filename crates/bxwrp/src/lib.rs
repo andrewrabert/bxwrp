@@ -2,9 +2,9 @@ pub mod backend;
 pub mod bridge;
 pub mod cli;
 pub mod config;
-pub mod host_tool;
+pub mod filter;
+pub mod host;
 pub mod mcp;
-pub mod mount;
 pub mod template;
 pub mod view;
 

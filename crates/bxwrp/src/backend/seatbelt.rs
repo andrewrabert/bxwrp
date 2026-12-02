@@ -1,36 +1,22 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use bxwrp_seatbelt::{Filter as Paths, Launch, Operation, Profile, Rule};
 
 use super::Backend;
 use crate::bridge::{BRIDGE_ENV, Bridge};
-use crate::config::{Http, MountMode, Settings, Source, ToolName};
-use crate::host_tool::{HostExecutable, HostOutput, ScriptInput, ScriptOutput, Written};
-use crate::mount::{Entry, Visibility};
-use crate::view::{
-    Fate, Filter, Location, Removal, Served, View, entry_of, read_located, scratch_dir, shape,
-    write_located,
+use crate::config::{Http, MountMode, Sandbox, Source};
+use crate::host::{
+    HostOutput, Located, ScriptInput, ScriptOutput, Written, read_located, write_located,
 };
-
-const SANDBOX_EXEC: &str = "sandbox-exec";
+use crate::view::{
+    Entry, Filter, Served, View, Visibility, entry_of, judge, own_fate, scratch_dir, shape,
+};
 
 const SHELL: &str = "/bin/bash";
 
 const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-
-const PREAMBLE: &[&str] = &[
-    "(deny default)",
-    "(allow process-exec* process-fork process-info* signal)",
-    "(allow sysctl-read)",
-    "(allow mach-lookup mach-task-name)",
-    "(allow ipc-posix-shm)",
-    "(allow file-read-metadata)",
-    r#"(allow file-read* (literal "/"))"#,
-    r#"(allow file-write-data (literal "/dev/null") (literal "/dev/tty"))"#,
-    r#"(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/tty"))"#,
-];
 
 const SYSTEM_READ: &[&str] = &[
     "/Applications",
@@ -45,11 +31,11 @@ const SYSTEM_READ: &[&str] = &[
     "/usr",
 ];
 
-pub(super) struct Seatbelt {
+pub struct Seatbelt {
     view: View,
     global: Filter,
-    base: Vec<String>,
-    tail: Vec<String>,
+    base: Vec<Rule>,
+    tail: Vec<Rule>,
     env: Vec<(String, String)>,
     cwd: PathBuf,
     #[allow(dead_code)]
@@ -60,56 +46,67 @@ pub(super) struct Seatbelt {
     bridge: Bridge,
 }
 
-fn quote(path: &Path) -> anyhow::Result<String> {
-    let text = path
-        .to_str()
-        .with_context(|| format!("{}: only UTF-8 paths can be sandboxed", path.display()))?;
-    Ok(text.replace('\\', r"\\").replace('"', "\\\""))
-}
-
-fn pattern(entry: Entry, path: &Path) -> anyhow::Result<String> {
-    let keyword = match entry {
-        Entry::Dir => "subpath",
-        Entry::File => "literal",
+fn preamble() -> Vec<Rule> {
+    use Operation::{
+        FileIoctl, FileRead, FileReadMetadata, FileWriteData, IpcPosixShm, MachLookup,
+        MachTaskName, ProcessExec, ProcessFork, ProcessInfo, Signal, SysctlRead,
     };
-    Ok(format!("({keyword} \"{}\")", quote(path)?))
+
+    let literal = |path: &str| Paths::Literal(PathBuf::from(path));
+    vec![
+        Rule::deny(vec![Operation::Default], vec![]),
+        Rule::allow(vec![ProcessExec, ProcessFork, ProcessInfo, Signal], vec![]),
+        Rule::allow(vec![SysctlRead], vec![]),
+        Rule::allow(vec![MachLookup, MachTaskName], vec![]),
+        Rule::allow(vec![IpcPosixShm], vec![]),
+        Rule::allow(vec![FileReadMetadata], vec![]),
+        Rule::allow(vec![FileRead], vec![literal("/")]),
+        Rule::allow(
+            vec![FileWriteData],
+            vec![literal("/dev/null"), literal("/dev/tty")],
+        ),
+        Rule::allow(
+            vec![FileIoctl],
+            vec![literal("/dev/dtracehelper"), literal("/dev/tty")],
+        ),
+    ]
 }
 
-fn rule(action: &str, operations: &str, entry: Entry, path: &Path) -> anyhow::Result<String> {
-    Ok(format!("({action} {operations} {})", pattern(entry, path)?))
+fn paths(entry: Entry, path: &Path) -> Vec<Paths> {
+    vec![match entry {
+        Entry::Dir => Paths::Subpath(path.to_path_buf()),
+        Entry::File => Paths::Literal(path.to_path_buf()),
+    }]
 }
 
-fn allow_read(rules: &mut Vec<String>, entry: Entry, path: &Path) -> anyhow::Result<()> {
-    rules.push(rule("allow", "file-read*", entry, path)?);
-    rules.push(rule("deny", "file-write*", entry, path)?);
-    Ok(())
+fn allow_read(rules: &mut Vec<Rule>, entry: Entry, path: &Path) {
+    rules.push(Rule::allow(vec![Operation::FileRead], paths(entry, path)));
+    rules.push(Rule::deny(vec![Operation::FileWrite], paths(entry, path)));
 }
 
-fn allow_write(rules: &mut Vec<String>, entry: Entry, path: &Path) -> anyhow::Result<()> {
-    rules.push(rule(
-        "allow",
-        "file-read* file-write* file-ioctl",
-        entry,
-        path,
-    )?);
-    Ok(())
+fn allow_write(rules: &mut Vec<Rule>, entry: Entry, path: &Path) {
+    rules.push(Rule::allow(
+        vec![
+            Operation::FileRead,
+            Operation::FileWrite,
+            Operation::FileIoctl,
+        ],
+        paths(entry, path),
+    ));
 }
 
-fn allow(
-    rules: &mut Vec<String>,
-    mode: MountMode,
-    entry: Entry,
-    path: &Path,
-) -> anyhow::Result<()> {
+fn allow(rules: &mut Vec<Rule>, mode: MountMode, entry: Entry, path: &Path) {
     match mode {
         MountMode::ReadOnly => allow_read(rules, entry, path),
         MountMode::ReadWrite => allow_write(rules, entry, path),
     }
 }
 
-fn deny_read(rules: &mut Vec<String>, entry: Entry, path: &Path) -> anyhow::Result<()> {
-    rules.push(rule("deny", "file-read* file-write*", entry, path)?);
-    Ok(())
+fn deny(rules: &mut Vec<Rule>, entry: Entry, path: &Path) {
+    rules.push(Rule::deny(
+        vec![Operation::FileRead, Operation::FileWrite],
+        paths(entry, path),
+    ));
 }
 
 fn resolve(path: &Path) -> PathBuf {
@@ -128,12 +125,12 @@ fn ensure_identity(target: &Path, host: &Path) -> anyhow::Result<()> {
 }
 
 impl Seatbelt {
-    pub(super) async fn new(settings: &Settings) -> anyhow::Result<Self> {
+    pub fn new(sandbox: &Sandbox) -> anyhow::Result<Self> {
         let tmp = scratch_dir()?;
         let shim = scratch_dir()?;
         let mut view = View::default();
 
-        for layer in &settings.layers {
+        for layer in &sandbox.layers {
             let served = match &layer.source {
                 Source::HostDir { host, mode } => {
                     ensure_identity(&layer.target, host)?;
@@ -153,44 +150,36 @@ impl Seatbelt {
                     "the seatbelt backend has no memory mounts: give the mount at {} a host path",
                     layer.target.display()
                 ),
-                Source::Remove => Served::Removed(match view.locate(None, &layer.target) {
-                    Location::Host { path, .. } => match std::fs::metadata(&path) {
-                        Ok(meta) if meta.is_dir() => Removal::Dir,
-                        Ok(_) => Removal::File,
-                        Err(_) => Removal::Nothing,
-                    },
-                    Location::Unmapped => Removal::Nothing,
-                }),
+                Source::Remove => Served::Removed {
+                    shadowed: view.shown(None, &layer.target),
+                },
             };
             view.push(layer.target.clone(), served, Filter::of_layer(layer));
         }
 
         let executable = std::env::current_exe().context("the bxwrp executable")?;
-        let mut tools: BTreeMap<ToolName, HostExecutable> = BTreeMap::new();
-        for (name, target) in settings.builtins() {
+        for name in sandbox.host_tools.keys() {
             std::os::unix::fs::symlink(&executable, shim.path().join(name.as_ref()))
                 .with_context(|| format!("the {} shim", name.as_ref()))?;
-            tools.insert(name.clone(), target.clone());
         }
-        let bridge = Bridge::listen(tools)?;
+        let bridge = Bridge::listen(sandbox.host_tools.clone())?;
 
-        let mut base = vec![String::from("(version 1)")];
-        base.extend(PREAMBLE.iter().map(|rule| (*rule).to_string()));
+        let mut base = preamble();
         for path in SYSTEM_READ {
-            allow_read(&mut base, Entry::Dir, Path::new(path))?;
+            allow_read(&mut base, Entry::Dir, Path::new(path));
         }
-        allow_write(&mut base, Entry::Dir, Path::new("/dev"))?;
+        allow_write(&mut base, Entry::Dir, Path::new("/dev"));
         let scratch = resolve(tmp.path());
-        allow_write(&mut base, Entry::Dir, &scratch)?;
+        allow_write(&mut base, Entry::Dir, &scratch);
 
         let mut env: Vec<(String, String)> = Vec::new();
         let mut path = None;
-        for (name, value) in settings.env() {
+        for (name, value) in &sandbox.env {
             if name == "PATH" {
-                path = Some(value.to_string());
+                path = Some(value.clone());
                 continue;
             }
-            env.push((name.to_string(), value.to_string()));
+            env.push((name.clone(), value.clone()));
         }
         env.push((
             String::from("PATH"),
@@ -209,117 +198,92 @@ impl Seatbelt {
             bridge.socket().to_string_lossy().into_owned(),
         ));
 
-        if matches!(view.locate(None, &settings.cwd), Location::Unmapped) {
-            tracing::warn!("{}: cwd is under no mount", settings.cwd.display());
+        if matches!(view.locate(None, &sandbox.cwd), Located::Unmapped) {
+            tracing::warn!("{}: cwd is under no mount", sandbox.cwd.display());
         }
         anyhow::ensure!(
-            settings.cwd.is_dir(),
+            sandbox.cwd.is_dir(),
             "{}: cwd is not a directory on this host, and the seatbelt \
              backend cannot make one",
-            settings.cwd.display()
+            sandbox.cwd.display()
         );
 
-        let mut tail = vec![
-            rule("allow", "file-read*", Entry::Dir, &resolve(shim.path()))?,
-            rule("allow", "file-read*", Entry::File, &resolve(&executable))?,
+        let network = vec![Operation::Network];
+        let tail = vec![
+            Rule::allow(
+                vec![Operation::FileRead],
+                paths(Entry::Dir, &resolve(shim.path())),
+            ),
+            Rule::allow(
+                vec![Operation::FileRead],
+                paths(Entry::File, &resolve(&executable)),
+            ),
+            match sandbox.http {
+                Http::Enabled => Rule::allow(network, vec![]),
+                Http::Disabled | Http::Unset => Rule::deny(network, vec![]),
+            },
+            Rule::allow(
+                vec![Operation::NetworkOutbound],
+                paths(Entry::File, &resolve(bridge.socket())),
+            ),
         ];
-        tail.push(match settings.http() {
-            Http::Enabled => String::from("(allow network*)"),
-            Http::Disabled => String::from("(deny network*)"),
-        });
-        tail.push(format!(
-            "(allow network-outbound (literal \"{}\"))",
-            quote(&resolve(bridge.socket()))?
-        ));
 
         Ok(Self {
             view,
-            global: Filter::of_view(settings),
+            global: Filter::of_view(sandbox),
             base,
             tail,
             env,
-            cwd: resolve(&settings.cwd),
+            cwd: resolve(&sandbox.cwd),
             tmp,
             shim,
             bridge,
         })
     }
 
-    fn launcher(&self) -> anyhow::Result<HostExecutable> {
-        let profile = self.profile()?;
-        Ok(HostExecutable {
-            path: PathBuf::from(SANDBOX_EXEC),
-            args: vec![String::from("-p"), profile],
-            cwd: Some(self.cwd.clone()),
-            env: self.env.clone(),
-            clear_env: true,
-        })
-    }
-
-    fn profile(&self) -> anyhow::Result<String> {
+    /// The host is walked on every run so filters see the files as they are now.
+    fn profile(&self) -> anyhow::Result<Profile> {
         let mut rules = self.base.clone();
         for layer in &self.view.layers {
             match &layer.served {
                 Served::Dir { host, mode } => {
-                    allow(&mut rules, *mode, Entry::Dir, host)?;
-                    if let Filter::By(filter) = &layer.filter {
+                    allow(&mut rules, *mode, Entry::Dir, host);
+                    if let Filter::By(_) = &layer.filter {
                         shape(
-                            |rel, entry| match filter
-                                .own_visibility(&Path::new("/").join(rel), entry)
-                            {
-                                Visibility::Shown => Fate::Shown,
-                                Visibility::Hidden => Fate::Hidden,
-                            },
+                            |rel, entry| own_fate(&layer.filter, rel, entry),
                             host,
                             host,
-                            &mut |entry, path| deny_read(&mut rules, entry, path),
+                            &mut |entry, path| deny(&mut rules, entry, path),
                         )?;
                     }
                 }
-                Served::File { host, mode } => {
-                    allow(&mut rules, *mode, Entry::File, host)?;
-                }
-                Served::Removed(Removal::File) => {
-                    deny_read(&mut rules, Entry::File, &resolve(&layer.target))?;
-                }
-                Served::Removed(Removal::Dir | Removal::Nothing) => {
-                    deny_read(&mut rules, Entry::Dir, &resolve(&layer.target))?;
-                }
+                Served::File { host, mode } => allow(&mut rules, *mode, Entry::File, host),
+                Served::Removed { .. } => deny(&mut rules, Entry::Dir, &resolve(&layer.target)),
             }
         }
-        if let Filter::By(global) = &self.global {
-            let judge = |own: &Filter, target: &Path, rel: &Path, entry: Entry| match own
-                .own_visibility(&Path::new("/").join(rel), entry)
-            {
-                Visibility::Hidden => Fate::Absent,
-                Visibility::Shown => match global.own_visibility(&target.join(rel), entry) {
-                    Visibility::Shown => Fate::Shown,
-                    Visibility::Hidden => Fate::Hidden,
-                },
-            };
+        if let Filter::By(_) = &self.global {
             for layer in &self.view.layers {
                 if let Served::Dir { host, .. } = &layer.served {
                     shape(
-                        |rel, entry| judge(&layer.filter, &layer.target, rel, entry),
+                        |rel, entry| judge(&layer.filter, &self.global, &layer.target, rel, entry),
                         host,
                         host,
-                        &mut |entry, path| deny_read(&mut rules, entry, path),
+                        &mut |entry, path| deny(&mut rules, entry, path),
                     )?;
                 }
             }
         }
         rules.extend(self.tail.iter().cloned());
-        rules.push(String::new());
-        Ok(rules.join("\n"))
+        Ok(Profile { rules })
     }
 
-    fn locate(&self, vfs: &Path) -> Location {
+    fn locate(&self, vfs: &Path) -> Located {
         match self.view.locate(None, vfs) {
-            Location::Host { path, mode } => match self.global.visibility(vfs, entry_of(&path)) {
-                Visibility::Shown => Location::Host { path, mode },
-                Visibility::Hidden => Location::Unmapped,
+            Located::Host { path, mode } => match self.global.visibility(vfs, entry_of(&path)) {
+                Visibility::Shown => Located::Host { path, mode },
+                Visibility::Hidden => Located::Unmapped,
             },
-            Location::Unmapped => Location::Unmapped,
+            Located::Unmapped => Located::Unmapped,
         }
     }
 }
@@ -334,18 +298,27 @@ impl Backend for Seatbelt {
         stdin: ScriptInput,
         output: ScriptOutput,
     ) -> anyhow::Result<HostOutput> {
-        let mut argv = vec![
-            String::from(SHELL),
-            String::from("-c"),
-            script.to_string(),
-            arg0.to_string(),
-        ];
+        let mut argv = vec![String::from("-c"), script.to_string(), arg0.to_string()];
         argv.extend(args);
-        let stdin = match stdin {
-            ScriptInput::Closed => None,
-            ScriptInput::Bytes(bytes) => Some(bytes),
+        let launch = Launch {
+            profile: self.profile()?,
+            program: PathBuf::from(SHELL),
+            args: argv,
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
         };
-        Ok(self.launcher()?.execute(argv, stdin, output).await?)
+        let output = match output {
+            ScriptOutput::Capture(limit) => bxwrp_seatbelt::Output::Capture(limit),
+            ScriptOutput::Inherit(limit) => bxwrp_seatbelt::Output::Inherit(limit),
+        };
+        let outcome = launch.run(stdin.into_bytes(), output).await?;
+        Ok(HostOutput {
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            exit_code: outcome.exit_code,
+            stdout_truncated: outcome.stdout_truncated,
+            stderr_truncated: outcome.stderr_truncated,
+        })
     }
 
     async fn read_text(&self, path: &Path) -> anyhow::Result<String> {

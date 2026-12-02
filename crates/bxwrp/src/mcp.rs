@@ -16,9 +16,7 @@ use serde_json::{Value, json};
 
 use crate::backend::Backend;
 use crate::config::{McpTool, ParamSpec, RemainderSpec, Settings};
-use crate::host_tool::HostExecutable;
-use crate::host_tool::HostOutput;
-use crate::host_tool::ScriptOutput;
+use crate::host::{HostExecutable, HostOutput, ScriptOutput};
 
 pub async fn serve(_sandbox: Box<dyn Backend>, settings: Settings) -> anyhow::Result<()> {
     let service = Server::new(settings).serve(stdio()).await?;

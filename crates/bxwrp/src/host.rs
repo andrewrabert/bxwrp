@@ -1,15 +1,26 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use bashkit::{CommandContext, CommandInput, CommandOutput, CommandStatus, async_trait};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::process::Command;
+
+use crate::config::MountMode;
 
 pub const FAILURE_EXIT_CODE: i32 = 1;
 
 pub enum ScriptInput {
     Closed,
     Bytes(Vec<u8>),
+}
+
+impl ScriptInput {
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Closed => None,
+            Self::Bytes(bytes) => Some(bytes),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +54,6 @@ pub struct HostExecutable {
     pub env: Vec<(String, String)>,
 
     pub clear_env: bool,
-}
-
-pub struct HostTool {
-    name: String,
-    executable: HostExecutable,
 }
 
 impl HostExecutable {
@@ -91,13 +97,6 @@ impl HostExecutable {
         command.args(args);
         command.stdin(stdin).stdout(stdout).stderr(stderr);
         command.spawn()?.wait().await
-    }
-}
-
-impl HostTool {
-    #[must_use]
-    pub const fn new(name: String, executable: HostExecutable) -> Self {
-        Self { name, executable }
     }
 }
 
@@ -191,92 +190,56 @@ async fn run(
     })
 }
 
-enum Delivery {
-    Sent,
-    ReaderClosed,
+/// Where a sandbox path lives on the host, if anywhere.
+pub enum Located {
+    Host { path: PathBuf, mode: MountMode },
+    Unmapped,
 }
 
-/// A closed reader ends the stream as in a shell pipeline; other errors propagate.
-fn delivery(written: bashkit::Result<()>) -> bashkit::Result<Delivery> {
-    match written {
-        Ok(()) => Ok(Delivery::Sent),
-        Err(bashkit::Error::Io(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-            Ok(Delivery::ReaderClosed)
-        }
-        Err(error) => Err(error),
-    }
+pub async fn read_located(location: Located, vfs: &Path) -> anyhow::Result<String> {
+    let Located::Host { path: host, .. } = location else {
+        anyhow::bail!("{}: outside every mount", vfs.display());
+    };
+    let meta = tokio::fs::metadata(&host)
+        .await
+        .map_err(|_| anyhow::anyhow!("File does not exist."))?;
+    anyhow::ensure!(
+        !meta.is_dir(),
+        "Illegal operation on a directory: {}",
+        vfs.display()
+    );
+    let bytes = tokio::fs::read(&host).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Stops early when the child closes its stdin; dropping the pipe is its EOF.
-async fn feed(input: CommandInput, mut pipe: impl AsyncWrite + Unpin) -> bashkit::Result<()> {
-    while let Some(chunk) = input.read_chunk().await? {
-        match pipe.write_all(&chunk).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-            Err(error) => return Err(bashkit::Error::Io(error)),
-        }
+pub async fn write_located(
+    location: Located,
+    vfs: &Path,
+    content: &str,
+) -> anyhow::Result<Written> {
+    let Located::Host { path: host, mode } = location else {
+        anyhow::bail!("{}: outside every mount", vfs.display());
+    };
+    anyhow::ensure!(
+        mode == MountMode::ReadWrite,
+        "{}: read-only mount",
+        vfs.display()
+    );
+    let existing = tokio::fs::metadata(&host).await.ok();
+    if let Some(meta) = &existing {
+        anyhow::ensure!(
+            !meta.is_dir(),
+            "Illegal operation on a directory: {}",
+            vfs.display()
+        );
     }
-    match pipe.shutdown().await {
-        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
-            Err(bashkit::Error::Io(error))
-        }
-        _ => Ok(()),
+    if let Some(parent) = host.parent() {
+        tokio::fs::create_dir_all(parent).await?;
     }
-}
-
-/// Stops when the reader closes; dropping the pipe sends the child SIGPIPE.
-async fn relay(mut pipe: impl AsyncRead + Unpin, output: CommandOutput) -> bashkit::Result<()> {
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = match pipe.read(&mut chunk).await {
-            Ok(0) => return Ok(()),
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(bashkit::Error::Io(error)),
-        };
-        match delivery(output.write_all(&chunk[..read]).await)? {
-            Delivery::Sent => {}
-            Delivery::ReaderClosed => return Ok(()),
-        }
-    }
-}
-
-#[async_trait]
-impl bashkit::Command for HostTool {
-    async fn execute(&self, ctx: CommandContext<'_>) -> bashkit::Result<CommandStatus> {
-        let mut command = self.executable.command();
-        command
-            .args(ctx.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                let message = format!("bxwrp: {}: {error}\n", self.name);
-                delivery(ctx.stderr.write_all(message.as_bytes()).await)?;
-                return Ok(CommandStatus::with_code(FAILURE_EXIT_CODE));
-            }
-        };
-        let (Some(pipe), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            unreachable!("every child stream is piped");
-        };
-        let input = ctx.stdin;
-        // An exited child reads no more input, so stop waiting on upstream.
-        let wait = async {
-            let fed = tokio::select! {
-                status = child.wait() => return status.map_err(bashkit::Error::Io),
-                fed = feed(input, pipe) => fed,
-            };
-            fed?;
-            child.wait().await.map_err(bashkit::Error::Io)
-        };
-        let (status, (), ()) =
-            tokio::try_join!(wait, relay(stdout, ctx.stdout), relay(stderr, ctx.stderr),)?;
-        Ok(CommandStatus::with_code(
-            status.code().unwrap_or(FAILURE_EXIT_CODE),
-        ))
-    }
+    tokio::fs::write(&host, content).await?;
+    Ok(if existing.is_some() {
+        Written::Updated
+    } else {
+        Written::Created
+    })
 }
