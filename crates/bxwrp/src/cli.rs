@@ -8,6 +8,7 @@ use crate::config::{
     Config, McpConfig, McpToolConfig, McpToolPath, MountConfig, MountModeConfig, PathsConfig,
     ToolConfig, ToolName, ToolPath,
 };
+use crate::mcp::McpToolName;
 
 #[derive(clap::Parser)]
 #[command(
@@ -164,10 +165,10 @@ pub struct Options {
         value_delimiter = ',',
         value_parser = clap::builder::TypedValueParser::try_map(
             clap::builder::StringValueParser::new(),
-            ToolName::try_from,
+            McpToolName::try_from,
         ),
     )]
-    pub mcp_enabled: Option<Vec<ToolName>>,
+    pub mcp_enabled: Option<Vec<McpToolName>>,
 }
 
 impl Cli {
@@ -188,7 +189,8 @@ impl Options {
                 anyhow::bail!("tool {} is named twice", spec.name.as_ref());
             }
             mcp_tools.insert(
-                spec.name.clone(),
+                McpToolName::try_from(String::from(spec.name.clone()))
+                    .map_err(|error| anyhow::anyhow!("--tool: {error}"))?,
                 McpToolConfig {
                     path: McpToolPath::Program(spec.host.clone()),
                     cwd: None,
@@ -197,6 +199,7 @@ impl Options {
                     stdin: None,
                     arg: None,
                     args: None,
+                    ok_exit_codes: None,
                 },
             );
             host_tools.insert(spec.name, stated(spec.host));

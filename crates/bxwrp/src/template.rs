@@ -60,21 +60,21 @@ fn utf8(path: &Path, name: &str) -> anyhow::Result<String> {
 
 #[derive(serde::Serialize)]
 struct FillContext<'a> {
-    value: &'a str,
+    value: &'a serde_json::Value,
     #[serde(flatten)]
     run: &'a RunInfo,
 }
 
-#[derive(Clone)]
-pub struct ArgsTemplate {
-    elements: Vec<String>,
-    takes_value: bool,
-    run: RunInfo,
+/// An arg's `args` or `default`, by whether an element names `{{ value }}`.
+pub enum ArgsTemplate {
+    /// No element names `{{ value }}`: the argv, rendered.
+    Fixed(Vec<String>),
+    Value(ValueTemplate),
 }
 
 impl ArgsTemplate {
     /// Elements that do not name `{{ value }}` are rendered now; the rest
-    /// are rendered by [`Self::fill`].
+    /// are rendered by [`ValueTemplate::fill`].
     pub(crate) fn new(elements: Vec<String>, run: &RunInfo) -> anyhow::Result<Self> {
         let env = base_env();
         let mut takes_value = false;
@@ -103,24 +103,27 @@ impl ArgsTemplate {
                 );
             }
         }
-        Ok(Self {
-            elements: rendered,
-            takes_value,
-            run: run.clone(),
+        Ok(if takes_value {
+            Self::Value(ValueTemplate {
+                elements: rendered,
+                run: run.clone(),
+            })
+        } else {
+            Self::Fixed(rendered)
         })
     }
+}
 
-    #[must_use]
-    pub const fn takes_value(&self) -> bool {
-        self.takes_value
-    }
+/// Argv elements, at least one of which names `{{ value }}`.
+#[derive(Clone)]
+pub struct ValueTemplate {
+    elements: Vec<String>,
+    run: RunInfo,
+}
 
-    #[must_use]
-    pub fn elements(&self) -> &[String] {
-        &self.elements
-    }
-
-    pub fn fill(&self, value: &str) -> anyhow::Result<Vec<String>> {
+impl ValueTemplate {
+    /// The argv for a caller's argument, which `{{ value }}` holds as the JSON value it is.
+    pub fn fill(&self, value: &serde_json::Value) -> anyhow::Result<Vec<String>> {
         let env = base_env();
         let context = FillContext {
             value,

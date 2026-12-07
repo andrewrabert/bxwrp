@@ -38,6 +38,7 @@ clap = { version = "4", features = ["derive", "env"] }
 etcetera = "0.11"
 ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
+jsonschema = { version = "0.64", default-features = false }
 minijinja = { version = "3", features = ["serde"] }
 rmcp = { version = "3", features = ["server", "transport-io"] }
 rustix = { version = "1", features = ["net", "process"] }

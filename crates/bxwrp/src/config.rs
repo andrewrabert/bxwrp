@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,8 +6,8 @@ use anyhow::Context as _;
 
 use crate::filter::PathFilter;
 use crate::host::HostExecutable;
-use crate::mcp::{Def, Invocation};
-use crate::template::{ArgsTemplate, RunInfo};
+use crate::mcp::{McpToolName, ValueSpec};
+use crate::template::{ArgsTemplate, RunInfo, ValueTemplate};
 
 const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
 
@@ -167,10 +167,10 @@ pub struct McpConfig {
     pub instructions: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<Vec<ToolName>>,
+    pub enabled: Option<Vec<McpToolName>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<BTreeMap<ToolName, McpToolConfig>>,
+    pub tools: Option<BTreeMap<McpToolName, McpToolConfig>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -195,6 +195,10 @@ pub struct McpToolConfig {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<RemainderConfig>,
+
+    /// Exit codes that are a normal result rather than a tool error; `[0]` when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok_exit_codes: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -227,6 +231,28 @@ pub struct ArgConfig {
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+
+    /// The caller must supply this arg.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+
+    /// The JSON Schema `type` of `{{ value }}`; `string` when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<ArgType>,
+
+    /// The JSON Schema `enum` of `{{ value }}`: the only values it may be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#enum: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ArgType {
+    String,
+    Integer,
+    Number,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -650,12 +676,13 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 
 #[derive(Clone)]
 pub struct McpTool {
-    pub name: ToolName,
+    pub name: McpToolName,
     pub target: HostExecutable,
     pub description: Option<String>,
     pub stdin: Option<StdinSpec>,
     pub params: Vec<ParamSpec>,
     pub remainder: Option<RemainderSpec>,
+    pub ok_exit_codes: Vec<i32>,
 }
 
 #[derive(Clone)]
@@ -668,9 +695,34 @@ pub struct StdinSpec {
 pub struct ParamSpec {
     pub name: String,
     pub description: Option<String>,
-    pub args: ArgsTemplate,
-    pub default: ArgsTemplate,
     pub hidden: bool,
+    pub kind: ParamKind,
+}
+
+/// What an arg adds to the argv, by whether its `args` names `{{ value }}`.
+#[derive(Clone)]
+pub enum ParamKind {
+    /// `on` when the caller passes true, `off` otherwise.
+    Flag {
+        on: Vec<String>,
+        off: Vec<String>,
+        required: bool,
+    },
+    /// `args` filled with the caller's value.
+    Value {
+        args: ValueTemplate,
+        value: ValueSpec,
+        unset: Unset,
+    },
+}
+
+/// What a value arg is when the caller leaves it out.
+#[derive(Clone)]
+pub enum Unset {
+    /// Leaving it out fails the call.
+    Required,
+    /// These elements stand in for it.
+    Default(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -679,26 +731,30 @@ pub struct RemainderSpec {
     pub prefix: Vec<String>,
 }
 
-fn mcp_tools(config: Option<&McpConfig>, run: &RunInfo) -> anyhow::Result<Vec<Def>> {
-    let mut available: HashSet<Def> = HashSet::new();
+fn mcp_tools(config: Option<&McpConfig>, run: &RunInfo) -> anyhow::Result<Vec<McpTool>> {
+    let mut available: BTreeMap<&McpToolName, McpTool> = BTreeMap::new();
     let stated = config.and_then(|mcp| mcp.tools.as_ref());
     for (name, entry) in stated.into_iter().flatten() {
-        available.insert(Def::new(Invocation::new(resolve_tool(name, entry, run)?)));
+        available.insert(name, resolve_tool(name, entry, run)?);
     }
     let Some(enabled) = config.and_then(|mcp| mcp.enabled.as_ref()) else {
-        return Ok(available.into_iter().collect());
+        return Ok(available.into_values().collect());
     };
     enabled
         .iter()
         .map(|name| {
             available
-                .take(name.as_ref())
+                .remove(name)
                 .with_context(|| format!("mcp.enabled: unknown tool `{}`", name.as_ref()))
         })
         .collect()
 }
 
-fn resolve_tool(name: &ToolName, entry: &McpToolConfig, run: &RunInfo) -> anyhow::Result<McpTool> {
+fn resolve_tool(
+    name: &McpToolName,
+    entry: &McpToolConfig,
+    run: &RunInfo,
+) -> anyhow::Result<McpTool> {
     let (path, fixed_args) = match entry.path.clone() {
         McpToolPath::Program(path) => (path, Vec::new()),
         McpToolPath::Argv(argv) => {
@@ -710,7 +766,7 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig, run: &RunInfo) -> anyhow
         }
     };
     let executable = host_executable(
-        name,
+        &ToolName::try_from(String::from(name.clone())).map_err(anyhow::Error::msg)?,
         ToolConfig {
             path,
             description: None,
@@ -729,21 +785,50 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig, run: &RunInfo) -> anyhow
             name.as_ref(),
         );
         let context = || format!("tool {}: arg {param_name}", name.as_ref());
-        let default = ArgsTemplate::new(param.default.clone().unwrap_or_default(), run)
-            .with_context(context)?;
-        anyhow::ensure!(
-            !default.takes_value(),
-            "tool {}: arg {param_name}: default holds {{{{ value }}}} \
-             but no value exists when unset",
-            name.as_ref(),
-        );
-        let args = ArgsTemplate::new(param.args.clone(), run).with_context(context)?;
+        let default = match &param.default {
+            None => None,
+            Some(elements) => {
+                match ArgsTemplate::new(elements.clone(), run).with_context(context)? {
+                    ArgsTemplate::Fixed(argv) => Some(argv),
+                    ArgsTemplate::Value(_) => anyhow::bail!(
+                        "tool {}: arg {param_name}: default holds {{{{ value }}}} \
+                         but no value exists when unset",
+                        name.as_ref(),
+                    ),
+                }
+            }
+        };
+        let kind = match ArgsTemplate::new(param.args.clone(), run).with_context(context)? {
+            ArgsTemplate::Fixed(on) => match (param.r#type, &param.r#enum) {
+                (None, None) => ParamKind::Flag {
+                    on,
+                    off: default.unwrap_or_default(),
+                    required: param.required,
+                },
+                _ => anyhow::bail!(
+                    "tool {}: arg {param_name}: type and enum describe {{{{ value }}}}, \
+                     which args does not hold",
+                    name.as_ref(),
+                ),
+            },
+            ArgsTemplate::Value(args) => ParamKind::Value {
+                args,
+                value: ValueSpec::new(param.r#type, param.r#enum.clone()).with_context(context)?,
+                unset: match (param.required, default) {
+                    (true, None) => Unset::Required,
+                    (false, default) => Unset::Default(default.unwrap_or_default()),
+                    (true, Some(_)) => anyhow::bail!(
+                        "tool {}: arg {param_name}: required, so default is never used",
+                        name.as_ref(),
+                    ),
+                },
+            },
+        };
         params.push(ParamSpec {
             name: param_name.to_string(),
             description: param.description.clone(),
-            args,
-            default,
             hidden: param.hidden,
+            kind,
         });
     }
     Ok(McpTool {
@@ -759,6 +844,7 @@ fn resolve_tool(name: &ToolName, entry: &McpToolConfig, run: &RunInfo) -> anyhow
             description: remainder.description.clone(),
             prefix: remainder.prefix.clone().unwrap_or_default(),
         }),
+        ok_exit_codes: entry.ok_exit_codes.clone().unwrap_or_else(|| vec![0]),
     })
 }
 
@@ -934,8 +1020,15 @@ fn mount_layers(
 pub struct Settings {
     backend: crate::backend::Kind,
     instructions: Option<String>,
-    mcp_tools: Vec<Def>,
+    mcp_tools: Vec<McpTool>,
     sandbox: Sandbox,
+}
+
+/// What the MCP server serves: every tool here is enabled.
+pub struct McpSettings {
+    pub instructions: Option<String>,
+    pub tools: Vec<McpTool>,
+    pub max_output_bytes: usize,
 }
 
 impl Settings {
@@ -1028,12 +1121,12 @@ impl Settings {
             .map(std::convert::AsRef::as_ref)
     }
 
-    pub fn take_mcp_tools(&mut self) -> Vec<Def> {
-        std::mem::take(&mut self.mcp_tools)
-    }
-
     #[must_use]
-    pub fn instructions(&self) -> Option<&str> {
-        self.instructions.as_deref()
+    pub fn into_mcp(self) -> McpSettings {
+        McpSettings {
+            instructions: self.instructions,
+            tools: self.mcp_tools,
+            max_output_bytes: self.sandbox.max_output_bytes,
+        }
     }
 }

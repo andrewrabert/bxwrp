@@ -85,12 +85,15 @@ mcp:
         jobs:
           description: Parallel jobs.
           args: [--jobs, "{{value}}"]
+          type: integer
         profile:
           description: Build profile to lint under.
           args: ["--profile={{value}}"]
+          enum: [dev, release]
         package:
-          description: Limit linting to one workspace package.
+          description: Workspace package to lint.
           args: [-p, "{{value}}"]
+          required: true
       args:
         description: Files passed through to the linter verbatim.
         prefix: ["--"]
@@ -98,6 +101,10 @@ mcp:
       path: [cargo, fmt]
       cwd: /home/ar/src/proj
       description: Format the project. Takes no input.
+    todo:
+      path: [grep, -rn, TODO, /home/ar/src/proj/src]
+      description: List TODO comments.
+      ok_exit_codes: [0, 1]
     run_info:
       path:
         - printf

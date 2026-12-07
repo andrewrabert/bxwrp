@@ -19,6 +19,7 @@ clap.workspace = true
 etcetera.workspace = true
 ignore.workspace = true
 indexmap.workspace = true
+jsonschema.workspace = true
 minijinja.workspace = true
 rmcp.workspace = true
 rustix.workspace = true
