@@ -104,7 +104,6 @@ pub struct Rule {
 }
 
 impl Rule {
-    #[must_use]
     pub fn allow(operations: Vec<Operation>, filters: Vec<Filter>) -> Self {
         Self {
             action: Action::Allow,
@@ -113,7 +112,6 @@ impl Rule {
         }
     }
 
-    #[must_use]
     pub fn deny(operations: Vec<Operation>, filters: Vec<Filter>) -> Self {
         Self {
             action: Action::Deny,

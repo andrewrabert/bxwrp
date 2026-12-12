@@ -1,12 +1,25 @@
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use bxwrp::bridge::{BRIDGE_ENV, shim};
-use bxwrp::cli::{BASHKIT_SESSION_ENV, BashkitTool, Cli, ConfigAction, Mode, Options};
-use bxwrp::config::{Config, Host, ToolName, normalize_path};
-use bxwrp::docs::Topic;
-use bxwrp::host::{ScriptInput, ScriptOutput};
-use bxwrp::mcp;
+mod backend;
+mod bridge;
+mod cli;
+mod config;
+mod docs;
+mod filter;
+mod host;
+mod mcp;
+mod template;
+mod view;
+
+use crate::bridge::{BRIDGE_ENV, shim};
+use crate::cli::{BASHKIT_SESSION_ENV, BashkitTool, Cli, ConfigAction, Mode, Options};
+use crate::config::{Config, Host, ToolName, normalize_path};
+use crate::docs::Topic;
+use crate::host::{ScriptInput, ScriptOutput};
+
+const APP_NAME: &str = env!("CARGO_CRATE_NAME");
+const APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), env!("VERSION_SUFFIX"));
 
 const SH: &str = "sh";
 
@@ -57,10 +70,9 @@ impl BridgeMain {
         let argv0 = argv.next().unwrap_or_default();
         let name = Path::new(&argv0)
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let tool = ToolName::try_from(name).map_err(|error| anyhow::anyhow!("bxwrp: {error}"))?;
-        let exit_code = shim(&self.socket, tool, argv.collect())?;
+        let exit_code = shim(&self.socket, &tool, argv.collect())?;
         std::process::exit(exit_code)
     }
 }
@@ -161,12 +173,15 @@ fn shell_main(exec: Option<Vec<String>>, mut options: Options) -> anyhow::Result
     let settings = host.resolve(overlay)?;
     let target = match exec {
         None => Target::Mcp,
-        Some(mut args) => {
-            if args.is_empty() {
+        Some(mut command) => {
+            if command.is_empty() {
                 stdin_script_target(SH)?
             } else {
-                let arg0 = args.remove(0);
-                Target::Invoke { arg0, args }
+                let arg0 = command.remove(0);
+                Target::Invoke {
+                    arg0,
+                    args: command,
+                }
             }
         }
     };
@@ -192,7 +207,7 @@ fn bashkit_main(tool: BashkitTool, mut options: Options) -> anyhow::Result<()> {
     let settings = host.resolve(options.into_config()?)?;
     let resolve = |path: &str| normalize_path(&settings.cwd().join(path));
     tokio::runtime::Runtime::new()?.block_on(async {
-        let sandbox = bxwrp::backend::new(&settings, session).await?;
+        let sandbox = backend::new(&settings, session).await?;
         match tool {
             BashkitTool::Bash { .. } => Ok(()),
             BashkitTool::Read {
@@ -288,11 +303,7 @@ fn read_stdin() -> std::io::Result<ScriptInput> {
     Ok(ScriptInput::Bytes(bytes))
 }
 
-fn run(
-    target: Target,
-    settings: bxwrp::config::Settings,
-    session: Option<PathBuf>,
-) -> anyhow::Result<()> {
+fn run(target: Target, settings: config::Settings, session: Option<PathBuf>) -> anyhow::Result<()> {
     let invocation = match target {
         Target::Mcp => None,
         Target::StdinScript { arg0 } => {
@@ -312,7 +323,7 @@ fn run(
     };
     let limit = settings.max_output_bytes();
     let result = tokio::runtime::Runtime::new()?.block_on(async {
-        let sandbox = bxwrp::backend::new(&settings, session).await?;
+        let sandbox = backend::new(&settings, session).await?;
         if let Some((script, arg0, args, _)) = invocation {
             Ok::<_, anyhow::Error>(Some(
                 sandbox

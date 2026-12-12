@@ -51,10 +51,10 @@ pub struct Response {
     pub exit_code: i32,
 }
 
+const SOCKET_FILE: &str = "bridge.sock";
+
 pub struct Bridge {
-    #[allow(dead_code)]
     dir: tempfile::TempDir,
-    socket: PathBuf,
     listener: tokio::task::JoinHandle<()>,
 }
 
@@ -64,7 +64,7 @@ impl Bridge {
             .prefix("bxwrp-")
             .tempdir()
             .context("the host tool socket directory")?;
-        let socket = dir.path().join("bridge.sock");
+        let socket = dir.path().join(SOCKET_FILE);
         let bound = std::os::unix::net::UnixListener::bind(&socket)
             .with_context(|| format!("the host tool socket at {}", socket.display()))?;
         bound.set_nonblocking(true)?;
@@ -87,16 +87,11 @@ impl Bridge {
                 });
             }
         });
-        Ok(Self {
-            dir,
-            socket,
-            listener,
-        })
+        Ok(Self { dir, listener })
     }
 
-    #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    pub fn socket(&self) -> PathBuf {
+        self.dir.path().join(SOCKET_FILE)
     }
 }
 
@@ -121,7 +116,7 @@ async fn serve(
         match serde_json::from_slice::<Request>(line.strip_suffix(b"\n").unwrap_or(&line)) {
             Ok(request) => dispatch(tools, request, stdin, stdout, stderr).await,
             Err(error) => {
-                complain(&stderr, format!("bxwrp: host tool request: {error}"));
+                complain(&stderr, &format!("bxwrp: host tool request: {error}"));
                 FAILURE_EXIT_CODE
             }
         };
@@ -132,7 +127,7 @@ async fn serve(
     Ok(())
 }
 
-fn complain(stderr: &OwnedFd, message: String) {
+fn complain(stderr: &OwnedFd, message: &str) {
     if let Ok(spare) = stderr.try_clone() {
         let mut sink = std::fs::File::from(spare);
         let _ = writeln!(sink, "{message}");
@@ -150,7 +145,7 @@ async fn dispatch(
     let Some(executable) = tools.get(&request.name) else {
         complain(
             &stderr,
-            format!("bxwrp: {}: no such host tool", request.name.as_ref()),
+            &format!("bxwrp: {}: no such host tool", request.name.as_ref()),
         );
         return NO_SUCH_TOOL_EXIT_CODE;
     };
@@ -166,7 +161,10 @@ async fn dispatch(
         Ok(status) => status.code().unwrap_or(FAILURE_EXIT_CODE),
         Err(error) => {
             if let Ok(spare) = spare {
-                complain(&spare, format!("bxwrp: {}: {error}", request.name.as_ref()));
+                complain(
+                    &spare,
+                    &format!("bxwrp: {}: {error}", request.name.as_ref()),
+                );
             }
             FAILURE_EXIT_CODE
         }
@@ -201,7 +199,7 @@ async fn receive(stream: &tokio::net::UnixStream) -> anyhow::Result<(Vec<u8>, Ve
     }
 }
 
-pub fn shim(socket: &Path, name: ToolName, args: Vec<OsString>) -> anyhow::Result<i32> {
+pub fn shim(socket: &Path, name: &ToolName, args: Vec<OsString>) -> anyhow::Result<i32> {
     let mut stated = Vec::with_capacity(args.len());
     for arg in args {
         stated.push(

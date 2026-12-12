@@ -14,7 +14,6 @@ pub enum ScriptInput {
 }
 
 impl ScriptInput {
-    #[must_use]
     pub fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
             Self::Closed => None,

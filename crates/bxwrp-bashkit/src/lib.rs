@@ -249,6 +249,10 @@ pub struct Bashkit {
 }
 
 impl Bashkit {
+    /// # Errors
+    ///
+    /// Fails when the view cannot be built from the spec's layers or the
+    /// execution profile is rejected.
     pub async fn new(spec: Spec) -> anyhow::Result<Self> {
         let memory: Arc<dyn bashkit::FileSystem> = Arc::new(bashkit::InMemoryFs::new());
         if !memory
@@ -269,8 +273,9 @@ impl Bashkit {
             Arc::new(MountTable::new(Arc::clone(&memory), layers));
         let table = filtered(table, spec.filter.as_ref());
 
-        let base = bashkit::ExecutionProfile::named(bashkit::ExecutionProfileName::Interactive);
-        let limits = base
+        let interactive =
+            bashkit::ExecutionProfile::named(bashkit::ExecutionProfileName::Interactive);
+        let limits = interactive
             .execution_limits()
             .clone()
             .max_aggregate_input_bytes(spec.max_input_bytes)
@@ -376,11 +381,13 @@ impl Bashkit {
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: Option<Vec<u8>>,
         output: Output,
     ) -> anyhow::Result<bashkit::ExecResult> {
-        let mut options = bashkit::ExecOptions::new().arg0(arg0).positional(args);
+        let mut options = bashkit::ExecOptions::new()
+            .arg0(arg0)
+            .positional(positional);
         if let Some(stdin) = stdin {
             options = options.stdin(stdin);
         }
@@ -406,16 +413,23 @@ impl Bashkit {
         }
     }
 
+    /// # Errors
+    ///
+    /// Fails when the session cannot be resumed or saved, or the script
+    /// cannot be run or its output written; a script's own failure is its exit code.
     pub async fn exec_script(
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: Option<Vec<u8>>,
         output: Output,
     ) -> anyhow::Result<ExecOutput> {
         let result = self
-            .session(async || self.run_script(script, arg0, args, stdin, output).await)
+            .session(async || {
+                self.run_script(script, arg0, positional, stdin, output)
+                    .await
+            })
             .await?;
         Ok(ExecOutput {
             stdout: result.stdout.into_bytes(),
@@ -426,11 +440,18 @@ impl Bashkit {
         })
     }
 
+    /// # Errors
+    ///
+    /// Fails when the path is not a file or the session cannot be resumed or saved.
     pub async fn read_text(&self, path: &Path) -> anyhow::Result<String> {
         let path = self.path(path);
         self.session(async || path.read_text().await).await
     }
 
+    /// # Errors
+    ///
+    /// Fails when the path is a directory, its parent cannot be created, or the
+    /// session cannot be resumed or saved.
     pub async fn write_text(&self, path: &Path, content: &str) -> anyhow::Result<Written> {
         let path = self.path(path);
         self.session(async || {
@@ -453,7 +474,6 @@ struct BashkitPath {
 }
 
 impl BashkitPath {
-    #[must_use]
     fn parent(&self) -> Self {
         Self {
             fs: Arc::clone(&self.fs),

@@ -36,12 +36,10 @@ pub enum Filter {
 }
 
 impl Filter {
-    #[must_use]
     pub fn of_layer(layer: &Layer) -> Self {
         Self::of(layer.filter.as_ref())
     }
 
-    #[must_use]
     pub fn of_view(sandbox: &Sandbox) -> Self {
         Self::of(sandbox.filter.as_ref())
     }
@@ -53,7 +51,6 @@ impl Filter {
         }
     }
 
-    #[must_use]
     pub fn visibility(&self, path: &Path, entry: Entry) -> Visibility {
         match self {
             Self::Unfiltered => Visibility::Shown,
@@ -61,7 +58,6 @@ impl Filter {
         }
     }
 
-    #[must_use]
     pub fn own_visibility(&self, path: &Path, entry: Entry) -> Visibility {
         match self {
             Self::Unfiltered => Visibility::Shown,
@@ -70,9 +66,23 @@ impl Filter {
     }
 }
 
+pub enum HostDir {
+    Existing(PathBuf),
+    Scratch(tempfile::TempDir),
+}
+
+impl HostDir {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Existing(path) => path,
+            Self::Scratch(dir) => dir.path(),
+        }
+    }
+}
+
 pub enum Served {
     Dir {
-        host: PathBuf,
+        host: HostDir,
         mode: MountMode,
     },
     File {
@@ -91,7 +101,6 @@ pub struct Resolved {
     pub filter: Filter,
 }
 
-#[must_use]
 pub fn entry_of(host: &Path) -> Entry {
     match std::fs::metadata(host) {
         Ok(meta) if meta.is_dir() => Entry::Dir,
@@ -114,7 +123,6 @@ impl View {
     }
 
     /// What the view shows at `vfs` on the host, if it exists there.
-    #[must_use]
     pub fn shown(&self, tmp: Option<&Path>, vfs: &Path) -> Option<Entry> {
         match self.locate(tmp, vfs) {
             Located::Host { path, .. } => match std::fs::metadata(&path) {
@@ -126,7 +134,6 @@ impl View {
         }
     }
 
-    #[must_use]
     pub fn locate(&self, tmp: Option<&Path>, vfs: &Path) -> Located {
         if let Some(tmp) = tmp
             && let Ok(rest) = vfs.strip_prefix(TMP)
@@ -140,7 +147,7 @@ impl View {
             match &layer.served {
                 Served::Dir { host, mode } => {
                     if let Ok(rest) = vfs.strip_prefix(&layer.target) {
-                        let path = host.join(rest);
+                        let path = host.path().join(rest);
                         let within = Path::new("/").join(rest);
                         return match layer.filter.visibility(&within, entry_of(&path)) {
                             Visibility::Shown => Located::Host { path, mode: *mode },
@@ -179,13 +186,9 @@ enum Descend {
     No,
 }
 
-fn walk(
-    host: &Path,
-    rel: &Path,
-    visit: &mut impl FnMut(&Path, Entry) -> anyhow::Result<Descend>,
-) -> anyhow::Result<()> {
+fn walk(host: &Path, rel: &Path, visit: &mut impl FnMut(&Path, Entry) -> Descend) {
     let Ok(entries) = std::fs::read_dir(host.join(rel)) else {
-        return Ok(());
+        return;
     };
     for entry in entries {
         let Ok(entry) = entry else {
@@ -196,11 +199,10 @@ fn walk(
             Ok(kind) if kind.is_dir() => Entry::Dir,
             _ => Entry::File,
         };
-        if let (Entry::Dir, Descend::Yes) = (kind, visit(&rel, kind)?) {
-            walk(host, &rel, visit)?;
+        if let (Entry::Dir, Descend::Yes) = (kind, visit(&rel, kind)) {
+            walk(host, &rel, visit);
         }
     }
-    Ok(())
 }
 
 pub enum Fate {
@@ -215,19 +217,19 @@ pub fn shape(
     host: &Path,
     target: &Path,
     hide: &mut impl FnMut(Entry, &Path),
-) -> anyhow::Result<()> {
+) {
     walk(
         host,
         Path::new(""),
         &mut |rel, entry| match fate(rel, entry) {
-            Fate::Shown => Ok(Descend::Yes),
+            Fate::Shown => Descend::Yes,
             Fate::Hidden => {
                 hide(entry, &target.join(rel));
-                Ok(Descend::No)
+                Descend::No
             }
-            Fate::Absent => Ok(Descend::No),
+            Fate::Absent => Descend::No,
         },
-    )
+    );
 }
 
 /// The fate of a path under a layer's own filter and then the view-wide one.

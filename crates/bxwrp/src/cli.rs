@@ -419,7 +419,7 @@ pub enum BashkitTool {
     },
 }
 
-#[derive(clap::Subcommand)]
+#[derive(Clone, Copy, clap::Subcommand)]
 pub enum ConfigAction {
     /// Print the config this run would use, its files and flags merged, as YAML
     #[command(after_help = config_export_help())]
@@ -554,7 +554,6 @@ pub struct Options {
 }
 
 impl Cli {
-    #[must_use]
     pub fn read() -> Self {
         <Self as clap::Parser>::parse()
     }

@@ -55,15 +55,13 @@ impl std::fmt::Display for Topic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = self
             .to_possible_value()
-            .map(|value| value.get_name().to_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |value| value.get_name().to_owned());
         write!(f, "{APP_NAME} {DOCS} {name}")
     }
 }
 
 impl Topic {
     /// Every topic, one per line: the command that prints it, and what it holds.
-    #[must_use]
     pub fn listing() -> String {
         let mut out = String::new();
         for topic in Self::value_variants() {
@@ -113,16 +111,15 @@ fn keys(name: Option<&str>, prefix: &str) -> anyhow::Result<String> {
             let names: Vec<String> = shapes.into_iter().map(|(name, _)| name).collect();
             return (names.join(" or "), None);
         }
-        if let Some(variants) = schema["oneOf"].as_array() {
-            let names: Vec<String> = variants
-                .iter()
-                .map(|variant| variant["const"].as_str().unwrap_or_default().to_owned())
-                .collect();
-            return (names.join("|"), None);
-        }
-        if let Some(values) = schema["enum"].as_array() {
+        let constants: Option<Vec<&Value>> = match schema["oneOf"].as_array() {
+            Some(variants) => Some(variants.iter().map(|variant| &variant["const"]).collect()),
+            None => schema["enum"]
+                .as_array()
+                .map(|values| values.iter().collect()),
+        };
+        if let Some(values) = constants {
             let names: Vec<String> = values
-                .iter()
+                .into_iter()
                 .map(|value| {
                     value
                         .as_str()
@@ -167,12 +164,7 @@ fn keys(name: Option<&str>, prefix: &str) -> anyhow::Result<String> {
     }
 
     fn walk(defs: &Value, mapping: &Value, prefix: &str, out: &mut String) {
-        let required: Vec<&str> = mapping["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let required = mapping["required"].as_array();
         for (key, property) in mapping["properties"].as_object().into_iter().flatten() {
             let path = if prefix.is_empty() {
                 key.clone()
@@ -180,10 +172,9 @@ fn keys(name: Option<&str>, prefix: &str) -> anyhow::Result<String> {
                 format!("{prefix}.{key}")
             };
             let (kind, nested) = shape(defs, property);
-            let need = if required.contains(&key.as_str()) {
-                ", required"
-            } else {
-                ""
+            let need = match required {
+                Some(required) if required.iter().any(|name| name == key.as_str()) => ", required",
+                _ => "",
             };
             let description = property["description"].as_str().unwrap_or_default();
             let _ = writeln!(out, "  {path}  ({kind}{need})\n      {description}");
@@ -207,7 +198,10 @@ fn keys(name: Option<&str>, prefix: &str) -> anyhow::Result<String> {
 
 /// `text` with every line indented by `by`.
 fn indented(text: &str, by: &str) -> String {
-    text.lines().map(|line| format!("{by}{line}\n")).collect()
+    text.lines().fold(String::new(), |mut out, line| {
+        let _ = writeln!(out, "{by}{line}");
+        out
+    })
 }
 
 fn config() -> anyhow::Result<String> {
@@ -218,8 +212,7 @@ fn config() -> anyhow::Result<String> {
     let keys = keys(None, "")?;
     let backend = Kind::default()
         .to_possible_value()
-        .map(|value| value.get_name().to_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |value| value.get_name().to_owned());
     let command_not_found = indented(DEFAULT_COMMAND_NOT_FOUND, "    ");
     let (example, mounts, tools, mcp, backends) = (
         Topic::Example,
@@ -341,15 +334,13 @@ fn backends() -> String {
         if let Some(value) = kind.to_possible_value() {
             let about = value
                 .get_help()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_else(String::new, ToString::to_string);
             let _ = writeln!(available, "  {:<10}{about}", value.get_name());
         }
     }
     let default = Kind::default()
         .to_possible_value()
-        .map(|value| value.get_name().to_owned())
-        .unwrap_or_default();
+        .map_or_else(String::new, |value| value.get_name().to_owned());
     let (mounts, tools, environment) = (Topic::Mounts, Topic::Tools, Topic::Environment);
     format!(
         "\

@@ -93,7 +93,6 @@ pub struct Invocation {
 }
 
 impl Invocation {
-    #[must_use]
     pub fn args(&self) -> Vec<OsString> {
         let mut args = Vec::new();
         for op in &self.ops {
@@ -103,6 +102,9 @@ impl Invocation {
         args
     }
 
+    /// # Errors
+    ///
+    /// Fails when bubblewrap cannot be started or its standard streams fail.
     pub async fn run(&self, stdin: Option<Vec<u8>>, output: Output) -> std::io::Result<Outcome> {
         let mut command = Command::new(BWRAP);
         command.args(self.args());

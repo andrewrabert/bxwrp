@@ -17,9 +17,12 @@ fn base_env() -> minijinja::Environment<'static> {
 /// Facts about the running bxwrp process that tool templates can name.
 #[derive(Clone, serde::Serialize)]
 pub struct RunInfo {
-    bxwrp_exe: String,
-    bxwrp_pid: u32,
-    bxwrp_cwd: String,
+    #[serde(rename = "bxwrp_exe")]
+    exe: String,
+    #[serde(rename = "bxwrp_pid")]
+    pid: u32,
+    #[serde(rename = "bxwrp_cwd")]
+    cwd: String,
 }
 
 impl RunInfo {
@@ -33,9 +36,9 @@ impl RunInfo {
     pub fn current(cwd: &Path) -> anyhow::Result<Self> {
         let exe = std::env::current_exe().context("the bxwrp executable")?;
         Ok(Self {
-            bxwrp_exe: utf8(&exe, "bxwrp_exe")?,
-            bxwrp_pid: std::process::id(),
-            bxwrp_cwd: utf8(cwd, "bxwrp_cwd")?,
+            exe: utf8(&exe, "bxwrp_exe")?,
+            pid: std::process::id(),
+            cwd: utf8(cwd, "bxwrp_cwd")?,
         })
     }
 

@@ -11,7 +11,7 @@ use crate::host::{
     HostOutput, Located, ScriptInput, ScriptOutput, Written, read_located, write_located,
 };
 use crate::view::{
-    Entry, Filter, Served, View, Visibility, entry_of, judge, own_fate, scratch_dir, shape,
+    Entry, Filter, HostDir, Served, View, Visibility, entry_of, judge, own_fate, scratch_dir, shape,
 };
 
 const SHELL: &str = "/bin/bash";
@@ -37,12 +37,10 @@ pub struct Seatbelt {
     base: Vec<Rule>,
     tail: Vec<Rule>,
     env: Vec<(String, String)>,
+    search_path: String,
     cwd: PathBuf,
-    #[allow(dead_code)]
     tmp: tempfile::TempDir,
-    #[allow(dead_code)]
     shim: tempfile::TempDir,
-    #[allow(dead_code)]
     bridge: Bridge,
 }
 
@@ -135,7 +133,7 @@ impl Seatbelt {
                 Source::HostDir { host, mode } => {
                     ensure_identity(&layer.target, host)?;
                     Served::Dir {
-                        host: host.clone(),
+                        host: HostDir::Existing(host.clone()),
                         mode: *mode,
                     }
                 }
@@ -162,15 +160,12 @@ impl Seatbelt {
             std::os::unix::fs::symlink(&executable, shim.path().join(name.as_ref()))
                 .with_context(|| format!("the {} shim", name.as_ref()))?;
         }
-        let bridge = Bridge::listen(sandbox.host_tools.clone())?;
 
         let mut base = preamble();
         for path in SYSTEM_READ {
             allow_read(&mut base, Entry::Dir, Path::new(path));
         }
         allow_write(&mut base, Entry::Dir, Path::new("/dev"));
-        let scratch = resolve(tmp.path());
-        allow_write(&mut base, Entry::Dir, &scratch);
 
         let mut env: Vec<(String, String)> = Vec::new();
         let mut path = None;
@@ -181,22 +176,6 @@ impl Seatbelt {
             }
             env.push((name.clone(), value.clone()));
         }
-        env.push((
-            String::from("PATH"),
-            format!(
-                "{}:{}",
-                resolve(shim.path()).display(),
-                path.as_deref().unwrap_or(DEFAULT_PATH)
-            ),
-        ));
-        env.push((
-            String::from("TMPDIR"),
-            scratch.to_string_lossy().into_owned(),
-        ));
-        env.push((
-            String::from(BRIDGE_ENV),
-            bridge.socket().to_string_lossy().into_owned(),
-        ));
 
         if matches!(view.locate(None, &sandbox.cwd), Located::Unmapped) {
             tracing::warn!("{}: cwd is under no mount", sandbox.cwd.display());
@@ -212,20 +191,12 @@ impl Seatbelt {
         let tail = vec![
             Rule::allow(
                 vec![Operation::FileRead],
-                paths(Entry::Dir, &resolve(shim.path())),
-            ),
-            Rule::allow(
-                vec![Operation::FileRead],
                 paths(Entry::File, &resolve(&executable)),
             ),
             match sandbox.http {
                 Http::Enabled => Rule::allow(network, vec![]),
                 Http::Disabled | Http::Unset => Rule::deny(network, vec![]),
             },
-            Rule::allow(
-                vec![Operation::NetworkOutbound],
-                paths(Entry::File, &resolve(bridge.socket())),
-            ),
         ];
 
         Ok(Self {
@@ -234,27 +205,29 @@ impl Seatbelt {
             base,
             tail,
             env,
+            search_path: path.unwrap_or_else(|| String::from(DEFAULT_PATH)),
             cwd: resolve(&sandbox.cwd),
             tmp,
             shim,
-            bridge,
+            bridge: Bridge::listen(sandbox.host_tools.clone())?,
         })
     }
 
     /// The host is walked on every run so filters see the files as they are now.
-    fn profile(&self) -> anyhow::Result<Profile> {
+    fn profile(&self) -> Profile {
         let mut rules = self.base.clone();
+        allow_write(&mut rules, Entry::Dir, &resolve(self.tmp.path()));
         for layer in &self.view.layers {
             match &layer.served {
                 Served::Dir { host, mode } => {
-                    allow(&mut rules, *mode, Entry::Dir, host);
+                    allow(&mut rules, *mode, Entry::Dir, host.path());
                     if let Filter::By(_) = &layer.filter {
                         shape(
                             |rel, entry| own_fate(&layer.filter, rel, entry),
-                            host,
-                            host,
+                            host.path(),
+                            host.path(),
                             &mut |entry, path| deny(&mut rules, entry, path),
-                        )?;
+                        );
                     }
                 }
                 Served::File { host, mode } => allow(&mut rules, *mode, Entry::File, host),
@@ -266,15 +239,23 @@ impl Seatbelt {
                 if let Served::Dir { host, .. } = &layer.served {
                     shape(
                         |rel, entry| judge(&layer.filter, &self.global, &layer.target, rel, entry),
-                        host,
-                        host,
+                        host.path(),
+                        host.path(),
                         &mut |entry, path| deny(&mut rules, entry, path),
-                    )?;
+                    );
                 }
             }
         }
+        rules.push(Rule::allow(
+            vec![Operation::FileRead],
+            paths(Entry::Dir, &resolve(self.shim.path())),
+        ));
         rules.extend(self.tail.iter().cloned());
-        Ok(Profile { rules })
+        rules.push(Rule::allow(
+            vec![Operation::NetworkOutbound],
+            paths(Entry::File, &resolve(&self.bridge.socket())),
+        ));
+        Profile { rules }
     }
 
     fn locate(&self, vfs: &Path) -> Located {
@@ -294,18 +275,37 @@ impl Backend for Seatbelt {
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: ScriptInput,
         output: ScriptOutput,
     ) -> anyhow::Result<HostOutput> {
         let mut argv = vec![String::from("-c"), script.to_string(), arg0.to_string()];
-        argv.extend(args);
+        argv.extend(positional);
         let launch = Launch {
-            profile: self.profile()?,
+            profile: self.profile(),
             program: PathBuf::from(SHELL),
             args: argv,
             cwd: self.cwd.clone(),
-            env: self.env.clone(),
+            env: {
+                let mut env = self.env.clone();
+                env.push((
+                    String::from("PATH"),
+                    format!(
+                        "{}:{}",
+                        resolve(self.shim.path()).display(),
+                        self.search_path
+                    ),
+                ));
+                env.push((
+                    String::from("TMPDIR"),
+                    resolve(self.tmp.path()).to_string_lossy().into_owned(),
+                ));
+                env.push((
+                    String::from(BRIDGE_ENV),
+                    self.bridge.socket().to_string_lossy().into_owned(),
+                ));
+                env
+            },
         };
         let output = match output {
             ScriptOutput::Capture(limit) => bxwrp_seatbelt::Output::Capture(limit),

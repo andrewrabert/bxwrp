@@ -47,7 +47,6 @@ impl Layer {
         }
     }
 
-    #[must_use]
     pub fn removed(target: &Path) -> Self {
         Self {
             target: normalize_path(target),

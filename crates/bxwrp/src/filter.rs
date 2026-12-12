@@ -21,7 +21,6 @@ impl PathFilter {
     }
 
     /// Whether `path` or any of its parents is filtered out.
-    #[must_use]
     pub fn hidden(&self, path: &Path, is_dir: bool) -> bool {
         if path == Path::new("/") {
             return false;
@@ -40,7 +39,6 @@ impl PathFilter {
     }
 
     /// Whether `path` itself is filtered out, ignoring its parents.
-    #[must_use]
     pub fn own_hidden(&self, path: &Path, is_dir: bool) -> bool {
         if path != Path::new("/") && self.exclude.matched(path, is_dir).is_ignore() {
             return true;

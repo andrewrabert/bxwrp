@@ -12,7 +12,8 @@ use crate::host::{
     HostOutput, Located, ScriptInput, ScriptOutput, Written, read_located, write_located,
 };
 use crate::view::{
-    Entry, Filter, Served, TMP, View, Visibility, entry_of, judge, own_fate, scratch_dir, shape,
+    Entry, Filter, HostDir, Served, TMP, View, Visibility, entry_of, judge, own_fate, scratch_dir,
+    shape,
 };
 
 const SHIM_DIR: &str = "/.bxwrp/bin";
@@ -41,9 +42,6 @@ pub struct Bwrap {
     global: Filter,
     tail: Vec<Op>,
     tmp: tempfile::TempDir,
-    #[allow(dead_code)]
-    scratch: Vec<tempfile::TempDir>,
-    #[allow(dead_code)]
     bridge: Bridge,
 }
 
@@ -106,7 +104,6 @@ fn base(ops: &mut Vec<Op>) -> anyhow::Result<()> {
 impl Bwrap {
     pub fn new(sandbox: &Sandbox) -> anyhow::Result<Self> {
         let tmp = scratch_dir()?;
-        let mut scratch = Vec::new();
         let mut view = View::default();
         let mut head = vec![Op::UnshareAll];
         if sandbox.http == Http::Enabled {
@@ -119,19 +116,17 @@ impl Bwrap {
         for layer in &sandbox.layers {
             let served = match &layer.source {
                 Source::HostDir { host, mode } => Served::Dir {
-                    host: host.clone(),
+                    host: HostDir::Existing(host.clone()),
                     mode: *mode,
                 },
                 Source::HostFile { host, mode } => Served::File {
                     host: host.clone(),
                     mode: *mode,
                 },
-                Source::Memory { mode } => {
-                    let dir = scratch_dir()?;
-                    let host = dir.path().to_path_buf();
-                    scratch.push(dir);
-                    Served::Dir { host, mode: *mode }
-                }
+                Source::Memory { mode } => Served::Dir {
+                    host: HostDir::Scratch(scratch_dir()?),
+                    mode: *mode,
+                },
                 Source::Remove => Served::Removed {
                     shadowed: view.shown(Some(tmp.path()), &layer.target),
                 },
@@ -147,13 +142,6 @@ impl Bwrap {
                 link: Path::new(SHIM_DIR).join(name.as_ref()),
             });
         }
-        let bridge = Bridge::listen(sandbox.host_tools.clone())?;
-        tail.push(bind(
-            MountMode::ReadWrite,
-            bridge.socket(),
-            Path::new(BRIDGE_SOCKET),
-        ));
-
         tail.push(Op::Dir(sandbox.cwd.clone()));
         tail.push(Op::Chdir(sandbox.cwd.clone()));
         tail.push(Op::Hostname(sandbox.hostname.clone()));
@@ -191,25 +179,24 @@ impl Bwrap {
             global: Filter::of_view(sandbox),
             tail,
             tmp,
-            scratch,
-            bridge,
+            bridge: Bridge::listen(sandbox.host_tools.clone())?,
         })
     }
 
     /// The host is walked on every run so filters see the files as they are now.
-    fn invocation(&self, command: Vec<String>) -> anyhow::Result<Invocation> {
+    fn invocation(&self, command: Vec<String>) -> Invocation {
         let mut ops = self.head.clone();
         for layer in &self.view.layers {
             match &layer.served {
                 Served::Dir { host, mode } => {
-                    ops.push(bind(*mode, host, &layer.target));
+                    ops.push(bind(*mode, host.path(), &layer.target));
                     if let Filter::By(_) = &layer.filter {
                         shape(
                             |rel, entry| own_fate(&layer.filter, rel, entry),
-                            host,
+                            host.path(),
                             &layer.target,
                             &mut |entry, path| ops.push(hide(entry, path)),
-                        )?;
+                        );
                     }
                 }
                 Served::File { host, mode } => ops.push(bind(*mode, host, &layer.target)),
@@ -228,10 +215,10 @@ impl Bwrap {
                 if let Served::Dir { host, .. } = &layer.served {
                     shape(
                         |rel, entry| judge(&layer.filter, &self.global, &layer.target, rel, entry),
-                        host,
+                        host.path(),
                         &layer.target,
                         &mut |entry, path| ops.push(hide(entry, path)),
-                    )?;
+                    );
                 }
             }
             shape(
@@ -247,10 +234,15 @@ impl Bwrap {
                 self.tmp.path(),
                 Path::new(TMP),
                 &mut |entry, path| ops.push(hide(entry, path)),
-            )?;
+            );
         }
+        ops.push(bind(
+            MountMode::ReadWrite,
+            &self.bridge.socket(),
+            Path::new(BRIDGE_SOCKET),
+        ));
         ops.extend(self.tail.iter().cloned());
-        Ok(Invocation { ops, command })
+        Invocation { ops, command }
     }
 
     fn locate(&self, vfs: &Path) -> Located {
@@ -270,7 +262,7 @@ impl Backend for Bwrap {
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: ScriptInput,
         output: ScriptOutput,
     ) -> anyhow::Result<HostOutput> {
@@ -280,13 +272,13 @@ impl Backend for Bwrap {
             script.to_string(),
             arg0.to_string(),
         ];
-        command.extend(args);
+        command.extend(positional);
         let output = match output {
             ScriptOutput::Capture(limit) => bxwrp_bwrap::Output::Capture(limit),
             ScriptOutput::Inherit(limit) => bxwrp_bwrap::Output::Inherit(limit),
         };
         let outcome = self
-            .invocation(command)?
+            .invocation(command)
             .run(stdin.into_bytes(), output)
             .await?;
         Ok(HostOutput {

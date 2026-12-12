@@ -44,7 +44,7 @@ pub trait Backend: Send + Sync {
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: ScriptInput,
         output: ScriptOutput,
     ) -> anyhow::Result<HostOutput>;

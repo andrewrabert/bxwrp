@@ -12,7 +12,6 @@ use crate::template::{ArgsTemplate, RunInfo, ValueTemplate};
 pub(crate) const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
 
 /// bxwrp's directory in the user's configuration directory, where its global config file is.
-#[must_use]
 pub(crate) fn global_config_dir() -> Option<PathBuf> {
     use etcetera::BaseStrategy as _;
 
@@ -64,12 +63,10 @@ impl Host {
         Ok(Self { cwd, paths, config })
     }
 
-    #[must_use]
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
 
-    #[must_use]
     pub fn merge(self, overlay: Config) -> Config {
         self.config.merge(overlay)
     }
@@ -385,12 +382,6 @@ impl<'de> serde::Deserialize<'de> for EnvConfig {
     }
 }
 
-impl EnvConfig {
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.0.iter()
-    }
-}
-
 impl IntoIterator for EnvConfig {
     type Item = (String, String);
     type IntoIter = std::collections::btree_map::IntoIter<String, String>;
@@ -490,7 +481,7 @@ pub struct ToolConfig {
     /// The program: a name looked up on the host's PATH, or a path holding /
     pub path: ToolPath,
 
-    /// What the tool does; the default command_not_found lists it
+    /// What the tool does; the default `command_not_found` lists it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
@@ -591,7 +582,6 @@ fn merge_mcp(base: Option<McpConfig>, overlay: Option<McpConfig>) -> Option<McpC
 }
 
 impl Config {
-    #[must_use]
     fn merge(self, overlay: Self) -> Self {
         Self {
             include: None,
@@ -707,7 +697,6 @@ pub struct Sandbox {
 }
 
 /// Resolves `.` and `..` lexically into an absolute path.
-#[must_use]
 pub fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
 
@@ -1149,29 +1138,18 @@ impl Settings {
         self.backend
     }
 
-    #[must_use]
     pub const fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
 
-    #[must_use]
     pub fn cwd(&self) -> &Path {
         &self.sandbox.cwd
     }
 
-    #[must_use]
     pub const fn max_output_bytes(&self) -> usize {
         self.sandbox.max_output_bytes
     }
 
-    pub fn host_tool_names(&self) -> impl Iterator<Item = &str> {
-        self.sandbox
-            .host_tools
-            .keys()
-            .map(std::convert::AsRef::as_ref)
-    }
-
-    #[must_use]
     pub fn into_mcp(self) -> McpSettings {
         McpSettings {
             instructions: self.instructions,

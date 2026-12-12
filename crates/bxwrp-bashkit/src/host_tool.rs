@@ -14,7 +14,6 @@ pub struct HostTool {
 }
 
 impl HostTool {
-    #[must_use]
     pub const fn new(name: String, executable: HostCommand) -> Self {
         Self { name, executable }
     }

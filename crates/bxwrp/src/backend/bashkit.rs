@@ -85,7 +85,7 @@ impl Backend for Bashkit {
         &self,
         script: &str,
         arg0: &str,
-        args: Vec<String>,
+        positional: Vec<String>,
         stdin: ScriptInput,
         output: ScriptOutput,
     ) -> anyhow::Result<HostOutput> {
@@ -95,7 +95,7 @@ impl Backend for Bashkit {
         };
         let result = self
             .0
-            .exec_script(script, arg0, args, stdin.into_bytes(), output)
+            .exec_script(script, arg0, positional, stdin.into_bytes(), output)
             .await?;
         Ok(HostOutput {
             stdout: result.stdout,
