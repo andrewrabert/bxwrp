@@ -127,7 +127,7 @@ impl CliMain {
             Mode::Docs { topic } => {
                 match topic {
                     None => print!("{}", Topic::listing()),
-                    Some(topic) => print!("{}", topic.text()?),
+                    Some(topic) => print!("{}", topic.text()),
                 }
                 Ok(())
             }

@@ -7,15 +7,13 @@
 use std::fmt::Write as _;
 
 use clap::ValueEnum as _;
-use serde_json::Value;
 
 use crate::APP_NAME;
 use crate::backend::Kind;
 use crate::cli::{BASHKIT, BASHKIT_SESSION_ENV, CONFIG, DOCS, EXEC, MCP};
 use crate::config::{
-    CONFIG_ENV, Config, DEFAULT_COMMAND_NOT_FOUND, DEFAULT_MAX_OUTPUT_BYTES,
-    GLOBAL_CONFIG_FILE_NAME, LOCAL_CONFIG_FILE_NAME, SANDBOX_HOSTNAME, SANDBOX_USERNAME,
-    global_config_dir,
+    CONFIG_ENV, DEFAULT_COMMAND_NOT_FOUND, DEFAULT_MAX_OUTPUT_BYTES, GLOBAL_CONFIG_FILE_NAME,
+    LOCAL_CONFIG_FILE_NAME, SANDBOX_HOSTNAME, SANDBOX_USERNAME, global_config_dir,
 };
 use crate::template::RunInfo;
 
@@ -32,7 +30,7 @@ impl std::fmt::Display for Help<'_> {
 /// A reference topic; its doc comment is its line in the listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Topic {
-    /// Where config files are read from, how they merge, and every key
+    /// Where config files are read from and how they merge
     Config,
     /// A config that uses every key
     Example,
@@ -75,125 +73,18 @@ impl Topic {
     }
 
     /// The topic's text.
-    pub fn text(self) -> anyhow::Result<String> {
+    pub fn text(self) -> String {
         match self {
             Self::Config => config(),
-            Self::Example => Ok(include_str!("../../../config.example.yaml").to_owned()),
+            Self::Example => include_str!("../../../config.example.yaml").to_owned(),
             Self::Mounts => mounts(),
-            Self::Backends => Ok(backends()),
+            Self::Backends => backends(),
             Self::Tools => tools(),
             Self::Mcp => mcp(),
-            Self::Shell => Ok(shell()),
-            Self::Environment => Ok(environment()),
+            Self::Shell => shell(),
+            Self::Environment => environment(),
         }
     }
-}
-
-/// The keys of the config's mapping `name` names in its JSON Schema, every key below them
-/// included, each under `prefix`: its path, its type, and its description.
-fn keys(name: Option<&str>, prefix: &str) -> anyhow::Result<String> {
-    /// A schema's type as the listing prints it, and the mapping under it whose keys the
-    /// listing goes on to, with the path from the schema's key to that mapping.
-    fn shape<'a>(defs: &'a Value, schema: &'a Value) -> (String, Option<(String, &'a Value)>) {
-        if let Some(reference) = schema["$ref"].as_str() {
-            let name = reference.rsplit('/').next().unwrap_or_default();
-            return shape(defs, &defs[name]);
-        }
-        if let Some(variants) = schema["anyOf"].as_array() {
-            let mut shapes: Vec<_> = variants
-                .iter()
-                .filter(|variant| variant["type"] != "null")
-                .map(|variant| shape(defs, variant))
-                .collect();
-            if shapes.len() == 1 {
-                return shapes.remove(0);
-            }
-            let names: Vec<String> = shapes.into_iter().map(|(name, _)| name).collect();
-            return (names.join(" or "), None);
-        }
-        let constants: Option<Vec<&Value>> = match schema["oneOf"].as_array() {
-            Some(variants) => Some(variants.iter().map(|variant| &variant["const"]).collect()),
-            None => schema["enum"]
-                .as_array()
-                .map(|values| values.iter().collect()),
-        };
-        if let Some(values) = constants {
-            let names: Vec<String> = values
-                .into_iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned)
-                })
-                .collect();
-            return (names.join("|"), None);
-        }
-        let kind = match &schema["type"] {
-            Value::String(kind) => kind.as_str(),
-            Value::Array(kinds) => kinds
-                .iter()
-                .filter_map(Value::as_str)
-                .find(|kind| *kind != "null")
-                .unwrap_or("any"),
-            _ => "any",
-        };
-        match kind {
-            "array" => {
-                let (item, nested) = shape(defs, &schema["items"]);
-                (
-                    format!("[{item}]"),
-                    nested.map(|(path, nested)| (format!("[]{path}"), nested)),
-                )
-            }
-            "object" if schema["properties"].is_object() => {
-                (String::from("mapping"), Some((String::new(), schema)))
-            }
-            "object" => {
-                let value = schema["patternProperties"]
-                    .as_object()
-                    .and_then(|patterns| patterns.values().next())
-                    .unwrap_or(&schema["additionalProperties"]);
-                let (value, nested) = shape(defs, value);
-                (
-                    format!("{{NAME: {value}}}"),
-                    nested.map(|(path, nested)| (format!(".NAME{path}"), nested)),
-                )
-            }
-            kind => (kind.to_owned(), None),
-        }
-    }
-
-    fn walk(defs: &Value, mapping: &Value, prefix: &str, out: &mut String) {
-        let required = mapping["required"].as_array();
-        for (key, property) in mapping["properties"].as_object().into_iter().flatten() {
-            let path = if prefix.is_empty() {
-                key.clone()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            let (kind, nested) = shape(defs, property);
-            let need = match required {
-                Some(required) if required.iter().any(|name| name == key.as_str()) => ", required",
-                _ => "",
-            };
-            let description = property["description"].as_str().unwrap_or_default();
-            let _ = writeln!(out, "  {path}  ({kind}{need})\n      {description}");
-            if let Some((suffix, nested)) = nested {
-                walk(defs, nested, &format!("{path}{suffix}"), out);
-            }
-        }
-    }
-
-    let schema = serde_json::to_value(schemars::schema_for!(Config))?;
-    let defs = &schema["$defs"];
-    let mapping = match name {
-        None => &schema,
-        Some(name) => &defs[name],
-    };
-    anyhow::ensure!(mapping.is_object(), "the config schema has no {name:?}");
-    let mut out = String::new();
-    walk(defs, mapping, prefix, &mut out);
-    Ok(out)
 }
 
 /// `text` with every line indented by `by`.
@@ -204,12 +95,11 @@ fn indented(text: &str, by: &str) -> String {
     })
 }
 
-fn config() -> anyhow::Result<String> {
+fn config() -> String {
     let global = global_config_dir().map_or_else(
         || String::from("(this system has no user configuration directory)"),
         |dir| dir.join(GLOBAL_CONFIG_FILE_NAME).display().to_string(),
     );
-    let keys = keys(None, "")?;
     let backend = Kind::default()
         .to_possible_value()
         .map_or_else(String::new, |value| value.get_name().to_owned());
@@ -226,12 +116,12 @@ fn config() -> anyhow::Result<String> {
         Help(&format!("{CONFIG} validate")),
         Help(&format!("{CONFIG} schema")),
     );
-    Ok(format!(
+    format!(
         "\
 CONFIG
 
 A run's settings are its config files, merged in order, with its flags merged over them.
-Every flag names the key it sets, as [config: KEY]. A config file is YAML.
+A flag that sets a key names it, as [config: KEY]. A config file is YAML.
 
 FILES
   With --config, the files it names, in order; an empty PATH names none.
@@ -239,12 +129,14 @@ FILES
   Else these, those that exist, in order:
     {global}
     the nearest {LOCAL_CONFIG_FILE_NAME} in the directory bxwrp runs in or a directory above it
-  A file that cannot be read or parsed fails the run, as does a key not listed under KEYS.
+  A file that cannot be read or parsed fails the run, as does a key the schema does not
+  define; see `{schema}`.
 
 INCLUDE
   A file's include lists files merged under it, in order, each relative to the including
-  file's directory, and the file itself is merged over them. An included file may include
-  more; a file that includes itself, directly or not, fails the run.
+  file's directory, its symlinks resolved, and the file itself is merged over them. An
+  included file may include more; a file that includes itself, directly or not, fails the
+  run.
 
 MERGING
   When a later file, or the flags, are merged over an earlier file:
@@ -258,9 +150,6 @@ MERGING
                              earlier one's
     every other key          the later replaces the earlier
 
-KEYS
-  NAME stands for a name of the mapping's own choosing.
-{keys}
 DEFAULTS
   backend                  {backend}
   cwd                      the directory bxwrp runs in
@@ -280,13 +169,13 @@ SEE ALSO
   `{example}`  a config that uses every key
   `{mounts}`, `{tools}`, `{mcp}`  what paths, tools and mcp do
 "
-    ))
+    )
 }
 
-fn mounts() -> anyhow::Result<String> {
-    let layer_keys = keys(Some("MountConfig"), "paths.mounts[]")?;
+fn mounts() -> String {
     let (backends, config) = (Topic::Backends, Topic::Config);
-    Ok(format!(
+    let schema = Help(&format!("{CONFIG} schema"));
+    format!(
         "\
 MOUNTS
 
@@ -315,17 +204,16 @@ A LAYER
 FILTERS
   paths.exclude and paths.include filter the whole view, by its paths. A layer's exclude and
   include filter that layer alone, by paths from its root, and only a host directory's.
-  Both are gitignore syntax, rooted at /.
+  Both are gitignore syntax, rooted at the root of what they filter.
     exclude   hides what it matches, and everything under a directory it matches
     include   when given, hides every file it does not match; it never hides a directory
   exclude wins over include. --exclude and --include add to paths.exclude and paths.include.
 
-KEYS OF A LAYER
-{layer_keys}
 SEE ALSO
   `{config}`  how the layers of several config files and the flags merge
+  `{schema}`  the JSON Schema, which defines a layer's keys
 "
-    ))
+    )
 }
 
 fn backends() -> String {
@@ -377,9 +265,9 @@ BWRAP
   host's system directories, read-only, and a /proc, /dev, /tmp and /run of its own.
 
 SEATBELT
-  sandbox-exec runs the host's shell under a profile that lets it read the host's system
-  directories and the layers, and write the rw layers and a scratch directory named by
-  TMPDIR. Its paths are the host's own, so cwd must be a directory of the host.
+  sandbox-exec runs the host's /bin/bash under a profile that lets it read the host's
+  system directories and the layers, and write /dev, the rw layers and a scratch directory
+  named by TMPDIR. Its paths are the host's own, so cwd must be a directory of the host.
 
 SEE ALSO
   `{mounts}`  the layers every backend builds its file system from
@@ -389,14 +277,14 @@ SEE ALSO
     )
 }
 
-fn tools() -> anyhow::Result<String> {
-    let tool_keys = keys(Some("ToolConfig"), "tools.NAME")?;
+fn tools() -> String {
     let variables = RunInfo::VARIABLES
         .map(|(name, about)| format!("    {{{{ {name} }}}}  {about}\n"))
         .concat();
     let command_not_found = indented(DEFAULT_COMMAND_NOT_FOUND, "    ");
     let (mcp, environment, config) = (Topic::Mcp, Topic::Environment, Topic::Config);
-    Ok(format!(
+    let schema = Help(&format!("{CONFIG} schema"));
+    format!(
         "\
 TOOLS
 
@@ -417,8 +305,6 @@ HOW ONE RUNS
   The entry NAME with path PATH [default: NAME], and also an MCP tool NAME that runs it with
   no arguments; see `{mcp}`.
 
-KEYS OF A TOOL
-{tool_keys}
 COMMAND NOT FOUND
   With bashkit, a command that is neither a builtin nor a host tool exits 127 after
   printing `bash: NAME: command not found` and then command_not_found: a minijinja template,
@@ -426,18 +312,19 @@ COMMAND NOT FOUND
 {command_not_found}
 SEE ALSO
   `{config}`  the merged config command_not_found is rendered with
+  `{schema}`  the JSON Schema, which defines a tool's keys
 "
-    ))
+    )
 }
 
-fn mcp() -> anyhow::Result<String> {
-    let tool_keys = keys(Some("McpToolConfig"), "mcp.tools.NAME")?;
+fn mcp() -> String {
     let variables = RunInfo::VARIABLES
         .map(|(name, about)| format!("    {{{{ {name} }}}}  {about}\n"))
         .concat();
     let (tools, config) = (Topic::Tools, Topic::Config);
     let serve = Help(MCP);
-    Ok(format!(
+    let schema = Help(&format!("{CONFIG} schema"));
+    format!(
         "\
 MCP
 
@@ -451,14 +338,16 @@ WHICH TOOLS
 
 A TOOL'S INPUTS
   Its inputSchema is an object that allows no other key:
-    stdin   with stdin: a string, written to the program's stdin
+    stdin   with stdin: a string, written to the program's stdin; required with
+            stdin.required
     NAME    for each entry of arg, a flag or a value; see ARGS
     args    with args: a list of strings
   No entry of arg may be named stdin or args.
 
 ARGS
   A flag is an arg whose args name no {{{{ value }}}}. Its input is a boolean [default: false]:
-  true adds its args to the argv, and false its default. It has no type or enum.
+  true adds its args to the argv, and false or left out its default; with required, a call
+  must give it. It has no type or enum.
   A value is an arg whose args name {{{{ value }}}}. Its input is of type [default: string],
   and one of enum when enum is given; its args are added, each rendered with {{{{ value }}}}
   the input. Left out, it adds its default, or with required fails the call. Its default
@@ -477,14 +366,13 @@ TEMPLATES
 THE RESULT
   The program's stdout, then its stderr, each cut at limits.max_output_bytes [default:
   {DEFAULT_MAX_OUTPUT_BYTES}] with a line saying so, then `(exit code N)` when N is not 0. An
-  exit code outside ok_exit_codes makes the result an error.
+  exit code outside ok_exit_codes [default: 0] makes the result an error.
 
-KEYS OF A TOOL
-{tool_keys}
 SEE ALSO
   `{config}`  how mcp.tools of several config files merge
+  `{schema}`  the JSON Schema, which defines an MCP tool's keys
 "
-    ))
+    )
 }
 
 fn shell() -> String {

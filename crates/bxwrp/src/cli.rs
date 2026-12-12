@@ -46,8 +46,8 @@ REFERENCE:
   hold the concepts no single command owns:
 {topics}
 CONFIG:
-  Every run reads config files, and its flags are merged over them; a flag names the key
-  it sets as [config: KEY]. See `{config}`.
+  Every run reads config files, and its flags are merged over them; a flag that sets a key
+  names it as [config: KEY]. See `{config}`.
 
 AS A SHELL:
   Run under the name sh or bash, or a name ending in -sh or -bash, {APP_NAME} is a shell that
@@ -251,19 +251,6 @@ STDOUT:
     )
 }
 
-fn config_schema_help() -> String {
-    format!(
-        "\
-READS:
-  Nothing.
-
-STDOUT:
-  The JSON Schema every config file is held to, with each key's description. The same
-  keys, as a listing, are in `{}`.",
-        Topic::Config
-    )
-}
-
 fn config_validate_help() -> String {
     format!(
         "\
@@ -425,7 +412,12 @@ pub enum ConfigAction {
     #[command(after_help = config_export_help())]
     Export,
     /// Print the JSON Schema of a config file
-    #[command(after_help = config_schema_help())]
+    #[command(after_help = "\
+READS:
+  Nothing.
+
+STDOUT:
+  The JSON Schema every config file is held to, with each key's description.")]
     Schema,
     /// Check this run's config files and flags as a run would resolve them
     #[command(after_help = config_validate_help())]
