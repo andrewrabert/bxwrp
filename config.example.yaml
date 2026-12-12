@@ -56,9 +56,8 @@ tools:
 
 mcp:
   instructions: |
-    Sandboxed shell over /home/ar/src/proj mounted at /work.
-    Changes under /work persist to the host; /scratch is ephemeral.
-  enabled: [bash, read, lint, run_info]
+    Host tools for /home/ar/src/proj. They run on the host, outside the sandbox.
+  enabled: [lint, todo, run_info]
   tools:
     lint:
       path: [cargo, clippy]

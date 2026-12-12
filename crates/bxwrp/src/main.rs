@@ -2,8 +2,9 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use bxwrp::bridge::{BRIDGE_ENV, shim};
-use bxwrp::cli::{BashkitTool, Cli, ConfigAction, Mode, Options};
+use bxwrp::cli::{BASHKIT_SESSION_ENV, BashkitTool, Cli, ConfigAction, Mode, Options};
 use bxwrp::config::{Config, Host, ToolName, normalize_path};
+use bxwrp::docs::Topic;
 use bxwrp::host::{ScriptInput, ScriptOutput};
 use bxwrp::mcp;
 
@@ -88,7 +89,7 @@ impl ShellMain {
         let host = Host::load(&[])?;
         install_log_subscriber();
         let settings = host.resolve(Config::default())?;
-        let session = session_path(std::env::var_os("BXWRP_BASHKIT_SESSION").map(PathBuf::from))?;
+        let session = session_path(std::env::var_os(BASHKIT_SESSION_ENV).map(PathBuf::from))?;
         let target = if self.args.is_empty() {
             stdin_script_target(self.shell)?
         } else {
@@ -111,6 +112,13 @@ impl CliMain {
             Mode::Config { action } => config_main(action, cli.options),
             Mode::Exec { args } => shell_main(Some(args), cli.options),
             Mode::Mcp => shell_main(None, cli.options),
+            Mode::Docs { topic } => {
+                match topic {
+                    None => print!("{}", Topic::listing()),
+                    Some(topic) => print!("{}", topic.text()?),
+                }
+                Ok(())
+            }
         }
     }
 }

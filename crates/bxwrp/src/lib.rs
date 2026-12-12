@@ -2,6 +2,7 @@ pub mod backend;
 pub mod bridge;
 pub mod cli;
 pub mod config;
+pub mod docs;
 pub mod filter;
 pub mod host;
 pub mod mcp;

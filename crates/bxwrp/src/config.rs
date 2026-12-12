@@ -9,10 +9,11 @@ use crate::host::HostExecutable;
 use crate::mcp::{McpToolName, ValueSpec};
 use crate::template::{ArgsTemplate, RunInfo, ValueTemplate};
 
-const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
+pub(crate) const GLOBAL_CONFIG_FILE_NAME: &str = "config.yaml";
 
+/// bxwrp's directory in the user's configuration directory, where its global config file is.
 #[must_use]
-fn global_config_dir() -> Option<PathBuf> {
+pub(crate) fn global_config_dir() -> Option<PathBuf> {
     use etcetera::BaseStrategy as _;
 
     etcetera::choose_base_strategy()
@@ -20,7 +21,10 @@ fn global_config_dir() -> Option<PathBuf> {
         .map(|strategy| strategy.config_dir().join("bxwrp"))
 }
 
-const LOCAL_CONFIG_FILE_NAME: &str = ".bxwrp.yaml";
+pub(crate) const LOCAL_CONFIG_FILE_NAME: &str = ".bxwrp.yaml";
+
+/// Names the one config file a run reads when no --config is given.
+pub(crate) const CONFIG_ENV: &str = "BXWRP_CONFIG";
 
 pub struct Host {
     cwd: PathBuf,
@@ -32,7 +36,7 @@ impl Host {
     pub fn load(cli_paths: &[PathBuf]) -> anyhow::Result<Self> {
         let cwd = std::env::current_dir().context("the directory bxwrp runs in is unreadable")?;
         let paths: Vec<PathBuf> = if cli_paths.is_empty() {
-            match std::env::var_os("BXWRP_CONFIG") {
+            match std::env::var_os(CONFIG_ENV) {
                 Some(value) if !value.is_empty() => vec![PathBuf::from(value)],
                 Some(_) => Vec::new(),
                 None => global_config_dir()
@@ -110,39 +114,51 @@ impl From<ToolPath> for String {
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Config files merged under this one, in order, each relative to this file's directory; this file is merged over them
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
 
+    /// Backend that runs the sandbox; see `bxwrp docs backends`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::backend::Kind>,
 
+    /// Working directory inside the sandbox; a relative path is from the directory bxwrp runs in
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
 
+    /// User name inside the sandbox; bashkit only
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
+    /// Host name inside the sandbox; bashkit and bwrap only
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
 
+    /// What a command that is not found prints after bash's own message: a minijinja template of the merged `config`; bashkit only; see `bxwrp docs tools`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_not_found: Option<String>,
 
+    /// Environment variables of the sandbox, its only ones
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<EnvConfig>,
 
+    /// Network access from the sandbox; see `bxwrp docs backends`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpConfig>,
 
+    /// Size limits
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<LimitsConfig>,
 
+    /// The sandbox's file system: its mount layers and filters; see `bxwrp docs mounts`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paths: Option<PathsConfig>,
 
+    /// Host programs the sandbox runs as commands, by command name; see `bxwrp docs tools`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<ToolName, ToolConfig>>,
 
+    /// What `bxwrp mcp` serves; see `bxwrp docs mcp`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpConfig>,
 }
@@ -150,12 +166,15 @@ pub struct Config {
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PathsConfig {
+    /// What to hide from the whole view, in gitignore syntax rooted at /; a hidden directory hides everything under it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude: Option<Vec<String>>,
 
+    /// When given, the only files of the whole view to show, in gitignore syntax rooted at /; directories stay
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
 
+    /// Layers, applied in order, each replacing everything under its target
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mounts: Option<Vec<MountConfig>>,
 }
@@ -163,12 +182,15 @@ pub struct PathsConfig {
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
+    /// The server's instructions to its client
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
 
+    /// The only tools to serve; every tool when unset
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<Vec<McpToolName>>,
 
+    /// Tools by name, each running a host program; a name holds 1 to 128 of A-Z, a-z, 0-9, _, - and .
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<McpToolName, McpToolConfig>>,
 }
@@ -176,23 +198,30 @@ pub struct McpConfig {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpToolConfig {
+    /// The program: a name looked up on the host's PATH, or a path holding /; or a list, the program then the arguments every call starts with
     pub path: McpToolPath,
 
+    /// Host directory the program runs in; the directory bxwrp runs in when unset
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
 
+    /// Variables added to bxwrp's own environment for the program
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<EnvConfig>,
 
+    /// The tool's description, as the client sees it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// Give the tool a `stdin` string input, written to the program's stdin
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdin: Option<StdinConfig>,
 
+    /// Inputs by name, each adding argv elements, in this order; see `bxwrp docs mcp`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arg: Option<indexmap::IndexMap<ToolName, ArgConfig>>,
 
+    /// Give the tool an `args` input, a list of strings added to the argv last
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<RemainderConfig>,
 
@@ -211,9 +240,11 @@ pub enum McpToolPath {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StdinConfig {
+    /// The input's description, as the client sees it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// The caller must supply it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
 }
@@ -221,14 +252,18 @@ pub struct StdinConfig {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArgConfig {
+    /// The input's description, as the client sees it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// The argv elements the input adds: a boolean input that adds them when true, unless one names `{{ value }}`, which makes it an input of `type` they are rendered with
     pub args: Vec<String>,
 
+    /// The argv elements added when the input is false or left out; none names `{{ value }}`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Vec<String>>,
 
+    /// Leave the input out of the inputSchema the client sees; a call may still give it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
 
@@ -258,9 +293,11 @@ pub enum ArgType {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemainderConfig {
+    /// The input's description, as the client sees it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// The argv elements before the caller's args, added only when it gives some
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix: Option<Vec<String>>,
 }
@@ -372,12 +409,13 @@ impl FromIterator<(String, String)> for EnvConfig {
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    /// true: the sandbox reaches public hosts; false: no network at all; see `bxwrp docs backends`
     pub enabled: bool,
 }
 
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = u64::MAX;
 
-const DEFAULT_MAX_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 
 pub const DEFAULT_COMMAND_NOT_FOUND: &str = "{% if config.tools is defined %}\
 {% for name, tool in config.tools | items %}\
@@ -388,9 +426,11 @@ help: list builtin commands";
 #[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
+    /// Most bytes of input a bashkit run reads in all; bashkit only
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_bytes: Option<u64>,
 
+    /// Most bytes kept of each of a command's stdout and stderr
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
 }
@@ -398,17 +438,22 @@ pub struct LimitsConfig {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MountConfig {
+    /// The host file or directory to mount; when unset, an empty scratch directory, discarded when bxwrp exits, or with rm nothing
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<PathBuf>,
 
+    /// Where it appears in the sandbox; host when unset; a relative path is from the directory bxwrp runs in
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vfs: Option<PathBuf>,
 
+    /// ro: read-only; rw: read-write, so writes reach the host; rm: vfs and everything under it are removed from the view
     pub mode: MountModeConfig,
 
+    /// As paths.exclude, rooted at the mount; a host directory only
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude: Option<Vec<String>>,
 
+    /// As paths.include, rooted at the mount; a host directory only
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<String>>,
 }
@@ -442,17 +487,22 @@ impl std::str::FromStr for MountModeConfig {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolConfig {
+    /// The program: a name looked up on the host's PATH, or a path holding /
     pub path: ToolPath,
 
+    /// What the tool does; the default command_not_found lists it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// Arguments before the command's own
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
 
+    /// Host directory the program runs in; the directory bxwrp runs in when unset
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
 
+    /// Variables added to bxwrp's own environment for the program
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<EnvConfig>,
 }

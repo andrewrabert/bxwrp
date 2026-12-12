@@ -23,7 +23,12 @@ pub struct RunInfo {
 }
 
 impl RunInfo {
-    const NAMES: [&'static str; 3] = ["bxwrp_exe", "bxwrp_pid", "bxwrp_cwd"];
+    /// Every variable a tool template may name, and what it holds.
+    pub(crate) const VARIABLES: [(&'static str, &'static str); 3] = [
+        ("bxwrp_exe", "the path of the running bxwrp executable"),
+        ("bxwrp_pid", "the running bxwrp's process ID"),
+        ("bxwrp_cwd", "the directory bxwrp runs in"),
+    ];
 
     pub fn current(cwd: &Path) -> anyhow::Result<Self> {
         let exe = std::env::current_exe().context("the bxwrp executable")?;
@@ -41,7 +46,7 @@ impl RunInfo {
             .with_context(|| format!("template {template:?}"))?;
         for variable in &parsed.undeclared_variables(false) {
             anyhow::ensure!(
-                Self::NAMES.contains(&variable.as_str()),
+                Self::VARIABLES.iter().any(|(name, _)| name == variable),
                 "template {template:?} names {{{{ {variable} }}}}; \
                  only {{{{ bxwrp_exe }}}}, {{{{ bxwrp_pid }}}}, and {{{{ bxwrp_cwd }}}} exist",
             );
@@ -86,7 +91,8 @@ impl ArgsTemplate {
             let variables = template.undeclared_variables(false);
             for variable in &variables {
                 anyhow::ensure!(
-                    variable == "value" || RunInfo::NAMES.contains(&variable.as_str()),
+                    variable == "value"
+                        || RunInfo::VARIABLES.iter().any(|(name, _)| name == variable),
                     "template {element:?} names {{{{ {variable} }}}}; \
                      only {{{{ value }}}}, {{{{ bxwrp_exe }}}}, {{{{ bxwrp_pid }}}}, \
                      and {{{{ bxwrp_cwd }}}} exist",

@@ -6,29 +6,10 @@ Supports [bashkit](https://bashkit.sh), [bubblewrap](https://github.com/containe
 
 ## Usage
 
-```
-Usage: bxwrp [OPTIONS] <COMMAND>
+bxwrp documents itself:
 
-Commands:
-  bashkit  Run a bashkit sandbox tool
-  config
-  exec
-  mcp
-  help    Print this message or the help of the given subcommand(s)
+- `bxwrp --help` lists the commands, the reference topics and the exit statuses.
+- `bxwrp COMMAND --help` is a command's whole contract: its options and the config keys they set, what it reads and writes, its stdout and stderr, and its exit status.
+- `bxwrp docs` lists the reference topics, and `bxwrp docs TOPIC` prints one: `config` (every key, where files are read from, how they merge), `example`, `mounts`, `backends`, `tools`, `mcp`, `shell` and `environment`.
 
-Options:
-      --config <PATH>
-      --bashkit-session <PATH>                     [env: BXWRP_BASHKIT_SESSION=]
-      --backend <BACKEND>                          [possible values: bashkit, bwrap, seatbelt]
-      --exclude <PATTERN>
-      --include <PATTERN>
-      --cwd <VFS_PATH>
-      --username <NAME>
-      --hostname <NAME>
-      --env <NAME=VALUE>
-  -m, --mount <[HOST_PATH][:VFS_PATH[:rm|ro|rw]]>
-      --tool <NAME[=PATH]>
-  -h, --help                                       Print help
-```
-
-Can also be used as a drop-in, non-interactive shell when symlinked to a name that is `sh` or `bash` or ends with `-sh` or `-bash`.
+It can also be used as a drop-in, non-interactive shell when symlinked to a name that is `sh` or `bash` or ends with `-sh` or `-bash`; see `bxwrp docs shell`.

@@ -25,12 +25,15 @@ mod seatbelt;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    /// bashkit's bash, in bxwrp's own process, over a file system held in memory
     #[default]
     Bashkit,
 
+    /// bubblewrap: the host's /bin/bash in new Linux namespaces
     #[cfg(target_os = "linux")]
     Bwrap,
 
+    /// sandbox-exec: the host's shell under a macOS seatbelt profile
     #[cfg(target_os = "macos")]
     Seatbelt,
 }
